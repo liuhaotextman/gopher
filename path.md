@@ -20,11 +20,11 @@
 |---|---|
 | 当前模块 | A — Task Scheduler |
 | 当前阶段 | A1 — 任务状态机与有界 Worker Pool |
-| 当前任务 | A1-2 — 有界 Worker Pool：提交、执行、取消、优雅退出，无 Goroutine 泄漏 |
+| 当前任务 | A1-3 — 并发与边界测试：队列满策略、Panic 恢复与高压基准测试 |
 | 任务状态 | 待开始 |
-| 最近验证 | `go test -v -race ./internal/scheduler/...` (通过, 1.008s) |
+| 最近验证 | `go test -v -race ./internal/scheduler/...` (通过, 1.088s) |
 | 当前阻塞 | 无 |
-| 下次进入时第一步 | 讨论 Worker Pool 的并发模型（任务缓冲队列、Worker 协程管理）及优雅退出（Stop）的语义设计。 |
+| 下次进入时第一步 | 讨论任务执行时的 Panic 捕获与恢复（Worker 存活）、队列满与超时提交（SubmitWithContext）的设计。 |
 
 > **注意**：上面是默认起点，并不意味着仓库已初始化。每次开始都要核对实际文件和 `git status --short`。
 
@@ -43,7 +43,7 @@
 
 - [x] **A0-1** 初始化单 Go module，确立包边界，首个 `go test ./...` 通过。
 - [x] **A1-1** 单机任务模型与状态机：明确状态转换和错误语义。
-- [ ] **A1-2** 有界 Worker Pool：提交、执行、取消、优雅退出，无 Goroutine 泄漏。
+- [x] **A1-2** 有界 Worker Pool：提交、执行、取消、优雅退出，无 Goroutine 泄漏。
 - [ ] **A1-3** 并发/边界测试：竞态检测、队列满、panic 与停止场景。
 - [ ] **A2-1** 重试、指数退避、超时与幂等策略。
 - [ ] **A2-2** 基础定时调度（明确时间语义与重复触发策略）。
@@ -101,33 +101,31 @@
 
 ## 4. 当前小任务卡
 
-**任务 ID**：A1-2  
-**目标**：实现单机有界 Worker Pool，支持固定并发数、任务缓冲、并发消费与优雅退出（无 Goroutine 泄漏）。
+**任务 ID**：A1-3  
+**目标**：提升 WorkerPool 的健壮性与边界防御：加入任务执行 Panic 恢复（保证 Worker 不挂死）、支持 Context 取消或超时提交（SubmitWithContext）、编写高并发压测基准。
 
 **本次范围**：
-- 定义 `WorkerPool` 结构体（含并发 Worker 数量、任务队列 Channel、生命周期控制 Context/Cancel、退出同步 WaitGroup）。
-- 实现 `Start()` 启动固定数量的 worker goroutine。
-- 实现 `Submit(task *Task)` 提交任务并处理队列满或 Pool 已关闭的边界情况。
-- 实现 `Stop()` / `StopWait()` 优雅退出：等待已投递/执行中的任务处理完毕并回收所有 Worker。
-- 编写测试验证并发执行、排队与优雅退出，无 Goroutine 泄漏。
+- Worker 执行防护：在 Worker 消费协程中加入 `recover()`，若某个 `task.Execute` 发生 panic，捕获该 panic 并将错误记录到 `task.Error`，任务转为 `TaskStateFailed`，Worker 协程继续稳定运行。
+- 提交控制：支持带 Context 的提交 `SubmitWithContext(ctx context.Context, task *Task) error`（当缓冲满时，外部可通过 Context 超时或取消退出，避免无限死等）。
+- 边界与基准测试：
+  - 测试用例：注入 Panic 任务，验证 Worker 协程不会崩溃且任务被标记为 `Failed`；
+  - 测试用例：在关闭后提交任务断言返回错误；
+  - 编写一个 `BenchmarkWorkerPool` 观察提交与执行吞吐。
 
-**明确不做**：优先级队列、定时调度、任务持久化、分布式租约。
+**明确不做**：定时调度、持久化存储、分布式协调。
 
 **先思考**：
-1. 当调用 `Stop()` 时，如果缓冲队列中还有未处理的任务，有两种常见语义：
-   - A. 允许队列中剩余的任务全部被 Worker 消费完再完全退出（Graceful Drain）；
-   - B. 立即丢弃排队任务，仅等待当前正在执行的任务完成。
-   你倾向于哪种语义？
-2. 在关闭任务通道 `close(queue)` 时，如果刚好有外部在并发调用 `Submit()`，Go 会产生什么致命错误（Panic）？如何防范？
+1. 在 Go 协程中，如果一个子协程发生未捕获的 `panic`，整个进程会发生什么？为什么外层的 `main` 无法通过普通 `recover()` 捕获到子协程的 panic？
+2. 在 `SubmitWithContext(ctx, task)` 中，如何利用 Go 的 `select` 语句同时监听 `taskChan` 写入、`ctx.Done()` 取消和 Pool 停机？
 
 **验收标准**：
-- [ ] 支持指定容量（MaxWorkers）并发运行 Worker。
-- [ ] 支持 `Submit(task)` 安全提交任务，对关闭状态有明确错误返回。
-- [ ] 实现优雅退出，保证所有 Worker 退出，`sync.WaitGroup` 正常回收。
-- [ ] 编写并发测试，通过 `go test -v -race ./internal/scheduler/...` 验证无数据竞争和无协程泄漏。
+- [ ] 任务发生 panic 时，Worker 进程不退出，`task.State()` 变为 `TaskStateFailed`，`task.Error` 记录 panic 信息。
+- [ ] 支持通过 Context 超时放弃向满队列提交任务。
+- [ ] 编写测试验证 Panic 恢复与超时放弃，通过 `go test -v -race ./internal/scheduler/...`。
+- [ ] 编写基准测试 `go test -bench=. -benchmem ./internal/scheduler/...`。
 
 **验证命令**：`go test -v -race ./internal/scheduler/...`（待运行）  
-**下一任务候选**：A1-3 — 并发与边界测试：队列满阻塞/拒绝、panic 恢复与高压基准测试。
+**下一任务候选**：A2-1 — 重试、指数退避、超时与幂等策略。
 
 ## 5. 学习日志（只追加，不覆盖历史）
 
@@ -136,6 +134,7 @@
 | 2026-11-20 | 项目规划 | 创建学习约定与路线文档；代码和测试尚未验证 | 五组件同仓库、先独立后集成；教学优先 | A0-1：确认 module path 并初始化 |
 | 2026-11-20 | A0-1 | 确认 module 路径为 `github.com/liuhaotextman/gopher`；建立 `internal/scheduler/` 并在白盒测试模式下运行 `go test -race ./...` 通过 (1.007s)；完成 GitHub 远端推送 | 厘清 Go `internal` 包隔离规则；确认单 Module 多子包架构与白盒测试策略 | A1-1：设计 Task 状态机与生命周期 |
 | 2026-11-20 | A1-1 | 实现 Task 状态机、TaskState 枚举、声明式流转表与 RWMutex 并发保护；完成非法跃迁防御、终态 FinishedAt 记录与测试覆盖；通过 `go test -v -race` (1.008s) | 状态机未导出封装防绕过；掌握利用 RWMutex 保护生命周期状态；表驱动覆盖合法与非法流转 | A1-2：设计有界 Worker Pool 与优雅退出 |
+| 2026-11-23 | A1-2 | 实现 WorkerPool：固定并发 Worker、有界 Channel 缓冲、任务状态机驱动；使用 RWMutex + sync.Once 保护退出，Stop 时解锁后等待 wg.Wait() 保证 Fail-Fast；测试通过 `go test -v -race` (1.088s, 单测 0.08s) | 理解 Go Channel Drain 优雅停机原理；理解锁粒度控制：避免在 Stop 持锁期间阻塞所有 Submitters；掌握协程池生命周期同步 | A1-3：Panic 恢复、Context 超时提交与边界压测 |
 
 > 日期使用本地实际日期；日志只写真实发生的事。随着记录变多，可将旧记录归档到 `docs/learning-log/`，但本节必须保留最近记录和归档链接。
 
@@ -148,6 +147,7 @@
 | D-003 | 2026-11-20 | AI 默认只指导、提问、Review，不接管实现 | 保留独立思考与编码训练；明确请求时可改为代写 |
 | D-004 | 2026-11-20 | scheduler 采用白盒测试（`package scheduler`） | 便于直接测试内部私有方法、状态机和锁状态；后续如有向外部暴露的顶层接口再辅以黑盒测试 |
 | D-005 | 2026-11-20 | Task.state 保持未导出，通过 State() 只读方法与 TransitionTo() 统一管控 | 防止外部直接篡改状态绕过流转校验与锁保护，确保状态机完整性与并发安全性 |
+| D-006 | 2026-11-23 | WorkerPool.Stop() 在修改状态后释放锁，在锁外执行 wg.Wait() | 避免外部 Submit 协程在 Pool 优雅排空期间被阻塞在 RLock 上数秒，确保关闭请求能够瞬间 Fail-Fast |
 
 ## 7. 待解决问题 / 停车场
 
