@@ -19,12 +19,12 @@
 | 字段 | 当前值 |
 |---|---|
 | 当前模块 | A — Task Scheduler |
-| 当前阶段 | A1 — 任务状态机与有界 Worker Pool |
-| 当前任务 | A1-3 — 并发与边界测试：队列满策略、Panic 恢复与高压基准测试 |
+| 当前阶段 | A2 — 重试、退避、超时与定时调度 |
+| 当前任务 | A2-1 — 重试、指数退避、超时与幂等策略 |
 | 任务状态 | 待开始 |
-| 最近验证 | `go test -v -race ./internal/scheduler/...` (通过, 1.088s) |
+| 最近验证 | `go test -v -race ./internal/scheduler/...` (通过, 5.090s)；`BenchmarkWorkerPool` (通过, ~416–448 ns/op, 208 B/op, 3 allocs/op) |
 | 当前阻塞 | 无 |
-| 下次进入时第一步 | 讨论任务执行时的 Panic 捕获与恢复（Worker 存活）、队列满与超时提交（SubmitWithContext）的设计。 |
+| 下次进入时第一步 | 讨论任务重试时的状态机演变（Failed 是否允许回退到 Pending/Retrying）、单任务执行超时（Task Timeout）以及指数退避算法设计。 |
 
 > **注意**：上面是默认起点，并不意味着仓库已初始化。每次开始都要核对实际文件和 `git status --short`。
 
@@ -32,7 +32,7 @@
 
 | 模块 | 当前状态 | 验收重点 |
 |---|---|---|
-| A. Task Scheduler | 未开始 | 有界并发、任务生命周期、重试、恢复与压测 |
+| A. Task Scheduler | 进行中 (A1 完成) | 有界并发、任务生命周期、重试、恢复与压测 |
 | B. Mini Redis | 未开始 | TCP/RESP、KV/TTL、持久化及并发安全 |
 | C. Mini MQ | 未开始 | ACK、重复投递、日志、消费组与背压 |
 | D. API Gateway | 未开始 | 代理、路由、负载均衡、超时/限流/熔断 |
@@ -44,7 +44,7 @@
 - [x] **A0-1** 初始化单 Go module，确立包边界，首个 `go test ./...` 通过。
 - [x] **A1-1** 单机任务模型与状态机：明确状态转换和错误语义。
 - [x] **A1-2** 有界 Worker Pool：提交、执行、取消、优雅退出，无 Goroutine 泄漏。
-- [ ] **A1-3** 并发/边界测试：竞态检测、队列满、panic 与停止场景。
+- [x] **A1-3** 并发/边界测试：竞态检测、队列满、panic 与停止场景。
 - [ ] **A2-1** 重试、指数退避、超时与幂等策略。
 - [ ] **A2-2** 基础定时调度（明确时间语义与重复触发策略）。
 - [ ] **A3-1** 持久化与重启恢复；用故障注入证明核心行为。
@@ -101,31 +101,30 @@
 
 ## 4. 当前小任务卡
 
-**任务 ID**：A1-3  
-**目标**：提升 WorkerPool 的健壮性与边界防御：加入任务执行 Panic 恢复（保证 Worker 不挂死）、支持 Context 取消或超时提交（SubmitWithContext）、编写高并发压测基准。
+**任务 ID**：A2-1  
+**目标**：为任务执行加入失败重试、指数退避（Exponential Backoff）、单任务执行超时控制（Task Timeout）以及幂等思考与防护。
 
 **本次范围**：
-- Worker 执行防护：在 Worker 消费协程中加入 `recover()`，若某个 `task.Execute` 发生 panic，捕获该 panic 并将错误记录到 `task.Error`，任务转为 `TaskStateFailed`，Worker 协程继续稳定运行。
-- 提交控制：支持带 Context 的提交 `SubmitWithContext(ctx context.Context, task *Task) error`（当缓冲满时，外部可通过 Context 超时或取消退出，避免无限死等）。
-- 边界与基准测试：
-  - 测试用例：注入 Panic 任务，验证 Worker 协程不会崩溃且任务被标记为 `Failed`；
-  - 测试用例：在关闭后提交任务断言返回错误；
-  - 编写一个 `BenchmarkWorkerPool` 观察提交与执行吞吐。
+- 任务执行超时控制：为单次 `task.Execute(ctx)` 注入可配置的超时 Context，区分任务自身报错与执行超时。
+- 重试与退避策略：`MaxRetries`、已重试次数 `RetryCount`、指数退避延迟计算（含 Jitter 抖动思考）。
+- 状态机扩展（如需）：明确重试期间的状态流转规则（如 `Running -> Retrying/Pending` 或耗尽次数后才进入终态 `Failed`）。
+- 单元测试：验证执行超时取消、成功重试恢复、耗尽最大重试次数进入终态 `Failed`。
 
-**明确不做**：定时调度、持久化存储、分布式协调。
+**明确不做**：定时调度（Cron/延迟队列放 A2-2）、磁盘持久化（放 A3-1）、分布式锁。
 
 **先思考**：
-1. 在 Go 协程中，如果一个子协程发生未捕获的 `panic`，整个进程会发生什么？为什么外层的 `main` 无法通过普通 `recover()` 捕获到子协程的 panic？
-2. 在 `SubmitWithContext(ctx, task)` 中，如何利用 Go 的 `select` 语句同时监听 `taskChan` 写入、`ctx.Done()` 取消和 Pool 停机？
+1. 为什么高并发场景下的重试要使用“指数退避 + 随机抖动（Jitter）”，而不是固定间隔（比如每 1 秒重试一次）？
+2. 如果一个任务在执行中**超时**或者**失败准备重试**，此时它是直接占用着当前 Worker 协程 `time.Sleep` 等退避时间好，还是重新放回队列/延迟调度好？各有什么代价？
+3. 任务执行成功了但确认/更新状态失败，或者由于超时/网络抖动导致同一个任务被执行了两次，业务侧如何配合实现幂等？
 
 **验收标准**：
-- [ ] 任务发生 panic 时，Worker 进程不退出，`task.State()` 变为 `TaskStateFailed`，`task.Error` 记录 panic 信息。
-- [ ] 支持通过 Context 超时放弃向满队列提交任务。
-- [ ] 编写测试验证 Panic 恢复与超时放弃，通过 `go test -v -race ./internal/scheduler/...`。
-- [ ] 编写基准测试 `go test -bench=. -benchmem ./internal/scheduler/...`。
+- [ ] 支持单任务执行超时控制，`task.Execute(ctx)` 能感知超时取消。
+- [ ] 支持可配置的重试次数与指数退避策略。
+- [ ] 状态机规则更新清晰，能区分“待重试”与“彻底失败”。
+- [ ] 单元测试覆盖超时、重试成功、重试耗尽失败场景，通过 `go test -v -race ./internal/scheduler/...`。
 
 **验证命令**：`go test -v -race ./internal/scheduler/...`（待运行）  
-**下一任务候选**：A2-1 — 重试、指数退避、超时与幂等策略。
+**下一任务候选**：A2-2 — 基础定时调度（明确时间语义与重复触发策略）。
 
 ## 5. 学习日志（只追加，不覆盖历史）
 
@@ -135,6 +134,7 @@
 | 2026-11-20 | A0-1 | 确认 module 路径为 `github.com/liuhaotextman/gopher`；建立 `internal/scheduler/` 并在白盒测试模式下运行 `go test -race ./...` 通过 (1.007s)；完成 GitHub 远端推送 | 厘清 Go `internal` 包隔离规则；确认单 Module 多子包架构与白盒测试策略 | A1-1：设计 Task 状态机与生命周期 |
 | 2026-11-20 | A1-1 | 实现 Task 状态机、TaskState 枚举、声明式流转表与 RWMutex 并发保护；完成非法跃迁防御、终态 FinishedAt 记录与测试覆盖；通过 `go test -v -race` (1.008s) | 状态机未导出封装防绕过；掌握利用 RWMutex 保护生命周期状态；表驱动覆盖合法与非法流转 | A1-2：设计有界 Worker Pool 与优雅退出 |
 | 2026-11-23 | A1-2 | 实现 WorkerPool：固定并发 Worker、有界 Channel 缓冲、任务状态机驱动；使用 RWMutex + sync.Once 保护退出，Stop 时解锁后等待 wg.Wait() 保证 Fail-Fast；测试通过 `go test -v -race` (1.088s, 单测 0.08s) | 理解 Go Channel Drain 优雅停机原理；理解锁粒度控制：避免在 Stop 持锁期间阻塞所有 Submitters；掌握协程池生命周期同步 | A1-3：Panic 恢复、Context 超时提交与边界压测 |
+| 2026-11-26 | A1-3 | 抽离 `runTask` 隔离 `defer recover()` 防止循环内 defer 堆积与单任务 panic 致 Worker 退出；统一 `SubmitWithContext` 读锁与 `Stop` 关通道的临界区；补充单 Worker panic 验证、队列满超时取消验证及 `BenchmarkWorkerPool`；`go test -v -race` (5.090s) 与 `BenchmarkWorkerPool` (416.4~447.6 ns/op, 208 B/op, 3 allocs/op) 全部通过 | 掌握 `defer` 的函数级作用域（vs 循环块）；理解 `总容纳量 = Worker数 + 缓冲容量` 与阻塞式 `select` 行为；掌握写锁内关闭 channel + 读锁保护 `select` 写入的无 panic 模式 | A2-1：设计任务重试、指数退避、执行超时与幂等策略 |
 
 > 日期使用本地实际日期；日志只写真实发生的事。随着记录变多，可将旧记录归档到 `docs/learning-log/`，但本节必须保留最近记录和归档链接。
 
@@ -148,6 +148,7 @@
 | D-004 | 2026-11-20 | scheduler 采用白盒测试（`package scheduler`） | 便于直接测试内部私有方法、状态机和锁状态；后续如有向外部暴露的顶层接口再辅以黑盒测试 |
 | D-005 | 2026-11-20 | Task.state 保持未导出，通过 State() 只读方法与 TransitionTo() 统一管控 | 防止外部直接篡改状态绕过流转校验与锁保护，确保状态机完整性与并发安全性 |
 | D-006 | 2026-11-23 | WorkerPool.Stop() 在修改状态后释放锁，在锁外执行 wg.Wait() | 避免外部 Submit 协程在 Pool 优雅排空期间被阻塞在 RLock 上数秒，确保关闭请求能够瞬间 Fail-Fast |
+| D-007 | 2026-11-26 | `SubmitWithContext` 持 `RLock` 进入阻塞 `select`，`Stop` 在写锁临界区内关闭 `taskChan` | 彻底消除“先检查状态解锁、再向已关闭 channel 写入”的并发夹缝 Panic；代价是若 `Submit` 传入无超时 Context 且队列满，Stop 需等待其入队完成 |
 
 ## 7. 待解决问题 / 停车场
 

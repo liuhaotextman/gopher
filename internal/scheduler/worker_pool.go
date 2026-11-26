@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 )
 
@@ -33,40 +34,59 @@ func (p *WorkerPool) Start() {
 		go func() {
 			defer p.wg.Done()
 			for task := range p.taskChan {
-				if task.Execute == nil {
-					continue
-				}
-				_ = task.TransitionTo(TaskStateRunning)
-				err := task.Execute(context.Background())
-				if err != nil {
-					task.Error = err
-					_ = task.TransitionTo(TaskStateFailed)
-					continue
-				}
-				_ = task.TransitionTo(TaskStateSuccess)
+				p.runTask(task)
 			}
 		}()
 	}
 }
 
-func (p *WorkerPool) Submit(task *Task) error {
+func (p *WorkerPool) runTask(task *Task) {
+	defer func() {
+		if err := recover(); err != nil {
+			err, ok := err.(error)
+			if !ok {
+				err = errors.New(fmt.Sprint(err))
+			}
+			task.Error = err
+			_ = task.TransitionTo(TaskStateFailed)
+		}
+	}()
+	if task.Execute == nil {
+		return
+	}
+	_ = task.TransitionTo(TaskStateRunning)
+	if err := task.Execute(context.Background()); err != nil {
+		task.Error = err
+		_ = task.TransitionTo(TaskStateFailed)
+		return
+	}
+	_ = task.TransitionTo(TaskStateSuccess)
+}
+
+func (p *WorkerPool) SubmitWithContext(ctx context.Context, task *Task) error {
 	p.workLock.RLock()
 	defer p.workLock.RUnlock()
 	if !p.isWorking {
 		return errors.New("worker pool is not running")
 	}
-	p.taskChan <- task
-	return nil
+
+	select {
+	case p.taskChan <- task:
+		return nil
+	case <-ctx.Done():
+		task.Error = ctx.Err()
+		_ = task.TransitionTo(TaskStateCancelled)
+		return ctx.Err()
+	}
 }
 
 func (p *WorkerPool) Stop() {
 	p.workLock.Lock()
 	p.isWorking = false
-	p.workLock.Unlock()
-
 	p.closeOnce.Do(func() {
 		close(p.taskChan)
 	})
+	p.workLock.Unlock()
 
 	p.wg.Wait()
 }
