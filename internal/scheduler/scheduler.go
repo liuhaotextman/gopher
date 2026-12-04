@@ -18,6 +18,7 @@ const (
 	TaskStateSuccess                    // 成功
 	TaskStateFailed                     // 失败
 	TaskStateCancelled                  // 取消
+	TaskStateRetrying                   // 重试
 )
 
 func (s TaskState) String() string {
@@ -32,6 +33,8 @@ func (s TaskState) String() string {
 		return "Failed"
 	case TaskStateCancelled:
 		return "Cancelled"
+	case TaskStateRetrying:
+		return "Retrying"
 	default:
 		return "Unknown"
 	}
@@ -39,10 +42,11 @@ func (s TaskState) String() string {
 
 var TaskTransitionMap = map[TaskState][]TaskState{
 	TaskStatePending:   {TaskStateRunning, TaskStateCancelled},
-	TaskStateRunning:   {TaskStateSuccess, TaskStateFailed, TaskStateCancelled},
+	TaskStateRunning:   {TaskStateSuccess, TaskStateFailed, TaskStateCancelled, TaskStateRetrying},
 	TaskStateSuccess:   {},
 	TaskStateFailed:    {},
 	TaskStateCancelled: {},
+	TaskStateRetrying:  {TaskStateRunning, TaskStateCancelled},
 }
 
 type Task struct {
@@ -54,6 +58,10 @@ type Task struct {
 	Execute    func(ctx context.Context) error
 	Error      error
 	mu         sync.RWMutex
+	Timeout    time.Duration
+	MaxRetries int
+	RetryCount int
+	BaseDelay  time.Duration
 }
 
 func NewTask() *Task {
@@ -62,6 +70,7 @@ func NewTask() *Task {
 		state:     TaskStatePending,
 		CreatedAt: time.Now(),
 		UpdatedAt: time.Now(),
+		BaseDelay: time.Second,
 	}
 }
 

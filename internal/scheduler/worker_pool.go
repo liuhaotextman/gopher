@@ -4,22 +4,29 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"sync"
+	"time"
 )
 
 type WorkerPool struct {
-	workerNum int
-	taskChan  chan *Task
-	wg        sync.WaitGroup
-	closeOnce sync.Once
-	isWorking bool
-	workLock  sync.RWMutex
+	workerNum  int
+	taskChan   chan *Task
+	wg         sync.WaitGroup
+	closeOnce  sync.Once
+	isWorking  bool
+	workLock   sync.RWMutex
+	maxDelay   time.Duration
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	retryWg    sync.WaitGroup
 }
 
 func NewWorkerPool(workerNum int) *WorkerPool {
 	return &WorkerPool{
 		workerNum: workerNum,
 		taskChan:  make(chan *Task, workerNum),
+		maxDelay:  3600 * time.Second,
 	}
 }
 
@@ -27,7 +34,11 @@ func (p *WorkerPool) Start() {
 	p.workLock.Lock()
 	defer p.workLock.Unlock()
 
+	stopCtx, stopCancel := context.WithCancel(context.Background())
+	p.stopCtx = stopCtx
+	p.stopCancel = stopCancel
 	p.isWorking = true
+
 	for i := 0; i < p.workerNum; i++ {
 		p.wg.Add(1)
 
@@ -55,12 +66,54 @@ func (p *WorkerPool) runTask(task *Task) {
 		return
 	}
 	_ = task.TransitionTo(TaskStateRunning)
-	if err := task.Execute(context.Background()); err != nil {
+	ctx := context.Background()
+	if task.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), task.Timeout)
+		defer cancel()
+	}
+	if err := task.Execute(ctx); err != nil {
 		task.Error = err
-		_ = task.TransitionTo(TaskStateFailed)
+		if task.RetryCount >= task.MaxRetries {
+			_ = task.TransitionTo(TaskStateFailed)
+			return
+		}
+		p.retrySubmit(ctx, task)
 		return
 	}
 	_ = task.TransitionTo(TaskStateSuccess)
+}
+
+func (p *WorkerPool) retrySubmit(ctx context.Context, task *Task) {
+	p.retryWg.Add(1)
+	task.RetryCount++
+	_ = task.TransitionTo(TaskStateRetrying)
+	delay := p.delay(task)
+	timer := time.NewTimer(delay)
+	go func() {
+		defer p.retryWg.Done()
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			if err := p.SubmitWithContext(p.stopCtx, task); err != nil {
+				_ = task.TransitionTo(TaskStateCancelled)
+			}
+		case <-p.stopCtx.Done():
+			_ = task.TransitionTo(TaskStateCancelled)
+		}
+	}()
+}
+
+func (p *WorkerPool) delay(task *Task) time.Duration {
+	delay := task.BaseDelay * (1 << uint(task.RetryCount-1))
+	if delay <= 0 {
+		return 0
+	}
+	if p.maxDelay > 0 && delay > p.maxDelay {
+		delay = p.maxDelay
+	}
+
+	return delay - time.Duration(rand.Intn(int(delay)))
 }
 
 func (p *WorkerPool) SubmitWithContext(ctx context.Context, task *Task) error {
@@ -81,6 +134,8 @@ func (p *WorkerPool) SubmitWithContext(ctx context.Context, task *Task) error {
 }
 
 func (p *WorkerPool) Stop() {
+	p.stopCancel()
+
 	p.workLock.Lock()
 	p.isWorking = false
 	p.closeOnce.Do(func() {
@@ -89,4 +144,5 @@ func (p *WorkerPool) Stop() {
 	p.workLock.Unlock()
 
 	p.wg.Wait()
+	p.retryWg.Wait()
 }

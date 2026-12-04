@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"testing"
@@ -96,6 +97,148 @@ func TestWorkerPoolCancel(t *testing.T) {
 	if task3.State() != TaskStateCancelled {
 		fmt.Println("task3 state:", task3.State())
 		t.Errorf("task3 should be cancelled.")
+	}
+}
+
+func TestWorkerPoolExecutionTimeout(t *testing.T) {
+	pool := NewWorkerPool(1)
+	pool.Start()
+
+	task := NewTask()
+	task.Timeout = 20 * time.Millisecond
+	task.Execute = func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if err := pool.SubmitWithContext(context.Background(), task); err != nil {
+		t.Fatal(err)
+	}
+	pool.Stop()
+
+	if task.State() != TaskStateFailed {
+		t.Fatalf("task state = %s, want %s", task.State(), TaskStateFailed)
+	}
+	if !errors.Is(task.Error, context.DeadlineExceeded) {
+		t.Fatalf("task error = %v, want %v", task.Error, context.DeadlineExceeded)
+	}
+}
+
+func TestWorkerPoolRetrySuccess(t *testing.T) {
+	pool := NewWorkerPool(1)
+	pool.Start()
+
+	task := NewTask()
+	task.MaxRetries = 1
+	task.BaseDelay = 0
+	attempts := 0
+	retryErr := errors.New("temporary failure")
+	task.Execute = func(context.Context) error {
+		attempts++
+		if attempts == 1 {
+			return retryErr
+		}
+		return nil
+	}
+	if err := pool.SubmitWithContext(context.Background(), task); err != nil {
+		t.Fatal(err)
+	}
+	waitForTaskState(t, task, TaskStateSuccess)
+	pool.Stop()
+
+	if task.State() != TaskStateSuccess {
+		t.Fatalf("task state = %s, want %s", task.State(), TaskStateSuccess)
+	}
+	if attempts != 2 {
+		t.Fatalf("task executed %d times, want 2", attempts)
+	}
+	if task.RetryCount != 1 {
+		t.Fatalf("retry count = %d, want 1", task.RetryCount)
+	}
+}
+
+func TestWorkerPoolRetryExhausted(t *testing.T) {
+	pool := NewWorkerPool(1)
+	pool.Start()
+
+	task := NewTask()
+	task.MaxRetries = 2
+	task.BaseDelay = 0
+	attempts := 0
+	retryErr := errors.New("persistent failure")
+	task.Execute = func(context.Context) error {
+		attempts++
+		return retryErr
+	}
+	if err := pool.SubmitWithContext(context.Background(), task); err != nil {
+		t.Fatal(err)
+	}
+	waitForTaskState(t, task, TaskStateFailed)
+	pool.Stop()
+
+	if task.State() != TaskStateFailed {
+		t.Fatalf("task state = %s, want %s", task.State(), TaskStateFailed)
+	}
+	if attempts != 3 {
+		t.Fatalf("task executed %d times, want 3", attempts)
+	}
+	if task.RetryCount != 2 {
+		t.Fatalf("retry count = %d, want 2", task.RetryCount)
+	}
+	if !errors.Is(task.Error, retryErr) {
+		t.Fatalf("task error = %v, want %v", task.Error, retryErr)
+	}
+}
+
+func TestWorkerPoolStopInterruptsRetry(t *testing.T) {
+	pool := NewWorkerPool(1)
+	pool.Start()
+
+	task := NewTask()
+	task.MaxRetries = 1
+	task.BaseDelay = time.Hour
+	attempts := 0
+	task.Execute = func(context.Context) error {
+		attempts++
+		return errors.New("retry me")
+	}
+	if err := pool.SubmitWithContext(context.Background(), task); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForTaskState(t, task, TaskStateRetrying)
+
+	stopped := make(chan struct{})
+	go func() {
+		pool.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not interrupt the retry backoff")
+	}
+
+	if task.State() != TaskStateCancelled {
+		t.Fatalf("task state = %s, want %s", task.State(), TaskStateCancelled)
+	}
+	if attempts != 1 {
+		t.Fatalf("task executed %d times, want 1", attempts)
+	}
+}
+
+func waitForTaskState(t *testing.T, task *Task, want TaskState) {
+	t.Helper()
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+
+	for task.State() != want {
+		select {
+		case <-deadline.C:
+			t.Fatalf("task state = %s, want %s", task.State(), want)
+		case <-ticker.C:
+		}
 	}
 }
 
