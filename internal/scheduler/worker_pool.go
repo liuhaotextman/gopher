@@ -20,13 +20,17 @@ type WorkerPool struct {
 	stopCtx    context.Context
 	stopCancel context.CancelFunc
 	retryWg    sync.WaitGroup
+	scheduleWg sync.WaitGroup
 }
 
 func NewWorkerPool(workerNum int) *WorkerPool {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	return &WorkerPool{
-		workerNum: workerNum,
-		taskChan:  make(chan *Task, workerNum),
-		maxDelay:  3600 * time.Second,
+		workerNum:  workerNum,
+		taskChan:   make(chan *Task, workerNum),
+		maxDelay:   3600 * time.Second,
+		stopCtx:    stopCtx,
+		stopCancel: stopCancel,
 	}
 }
 
@@ -34,11 +38,7 @@ func (p *WorkerPool) Start() {
 	p.workLock.Lock()
 	defer p.workLock.Unlock()
 
-	stopCtx, stopCancel := context.WithCancel(context.Background())
-	p.stopCtx = stopCtx
-	p.stopCancel = stopCancel
 	p.isWorking = true
-
 	for i := 0; i < p.workerNum; i++ {
 		p.wg.Add(1)
 
@@ -116,6 +116,33 @@ func (p *WorkerPool) delay(task *Task) time.Duration {
 	return delay - time.Duration(rand.Intn(int(delay)))
 }
 
+func (p *WorkerPool) ScheduleAfter(delay time.Duration, task *Task) {
+	p.workLock.Lock()
+	if p.isWorking == false {
+		_ = task.TransitionTo(TaskStateCancelled)
+		p.workLock.Unlock()
+		return
+	}
+
+	p.scheduleWg.Add(1)
+	p.workLock.Unlock()
+
+	timer := time.NewTimer(delay)
+	go func() {
+		defer p.scheduleWg.Done()
+		defer timer.Stop()
+
+		select {
+		case <-timer.C:
+			if err := p.SubmitWithContext(p.stopCtx, task); err != nil {
+				_ = task.TransitionTo(TaskStateCancelled)
+			}
+		case <-p.stopCtx.Done():
+			_ = task.TransitionTo(TaskStateCancelled)
+		}
+	}()
+}
+
 func (p *WorkerPool) SubmitWithContext(ctx context.Context, task *Task) error {
 	p.workLock.RLock()
 	defer p.workLock.RUnlock()
@@ -145,4 +172,5 @@ func (p *WorkerPool) Stop() {
 
 	p.wg.Wait()
 	p.retryWg.Wait()
+	p.scheduleWg.Wait()
 }

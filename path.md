@@ -21,10 +21,10 @@
 | 当前模块 | A — Task Scheduler |
 | 当前阶段 | A2 — 重试、退避、超时与定时调度 |
 | 当前任务 | A2-2 — 基础定时调度（明确时间语义与重复触发策略） |
-| 任务状态 | 待开始 |
-| 最近验证 | `go test -v -race ./internal/scheduler/...` (通过, 5.115s, 8 个用例全部通过) |
+| 任务状态 | 进行中：ScheduleAfter 已通过复验，周期调度待设计 |
+| 最近验证 | `go test -v -race -count=1 ./internal/scheduler/...`（现有 8 项通过）；5 项临时 ScheduleAfter 测试通过，并发停机用例以 `-race -count=100` 复跑通过 |
 | 当前阻塞 | 无 |
-| 下次进入时第一步 | 讨论定时调度的核心语义：一次性延迟任务 vs 周期性重复任务（Fixed Rate vs Fixed Delay）、触发精度与停机清理策略。 |
+| 下次进入时第一步 | 把 ScheduleAfter 的到期执行和并发停机用例补入仓库测试，再用间隔 100ms、执行耗时 250ms 的例子选择周期调度语义。 |
 
 > **注意**：上面是默认起点，并不意味着仓库已初始化。每次开始都要核对实际文件和 `git status --short`。
 
@@ -138,6 +138,9 @@
 | 2026-11-23 | A1-2 | 实现 WorkerPool：固定并发 Worker、有界 Channel 缓冲、任务状态机驱动；使用 RWMutex + sync.Once 保护退出，Stop 时解锁后等待 wg.Wait() 保证 Fail-Fast；测试通过 `go test -v -race` (1.088s, 单测 0.08s) | 理解 Go Channel Drain 优雅停机原理；理解锁粒度控制：避免在 Stop 持锁期间阻塞所有 Submitters；掌握协程池生命周期同步 | A1-3：Panic 恢复、Context 超时提交与边界压测 |
 | 2026-11-26 | A1-3 | 抽离 `runTask` 隔离 `defer recover()` 防止循环内 defer 堆积与单任务 panic 致 Worker 退出；统一 `SubmitWithContext` 读锁与 `Stop` 关通道的临界区；补充单 Worker panic 验证、队列满超时取消验证及 `BenchmarkWorkerPool`；`go test -v -race` (5.090s) 与 `BenchmarkWorkerPool` (416.4~447.6 ns/op, 208 B/op, 3 allocs/op) 全部通过 | 掌握 `defer` 的函数级作用域（vs 循环块）；理解 `总容纳量 = Worker数 + 缓冲容量` 与阻塞式 `select` 行为；掌握写锁内关闭 channel + 读锁保护 `select` 写入的无 panic 模式 | A2-1：设计任务重试、指数退避、执行超时与幂等策略 |
 | 2026-12-04 | A2-1 | 扩展 `TaskStateRetrying` 状态与流转规则；为 `Task` 增加 `Timeout`/`MaxRetries`/`RetryCount`/`BaseDelay`；实现 `runTask` 协程式执行超时、异步 `retrySubmit` 指数退避+抖动及 `stopCtx`/`retryWg` 停机打断重试；新增超时、重试恢复、重试耗尽、停机打断 4 组测试，`go test -v -race ./internal/scheduler/...` 8 个测试全部通过 (5.115s) | 理解 `context.Done()` 基于关闭 channel 实现广播唤醒，及 `WithTimeout` = `WithCancel` + 定时器；掌握 `retryWg.Add(1)` 同步前置与 `p.wg.Wait()` 先于 `p.retryWg.Wait()` 的并发收尾顺序 | A2-2：基础定时调度与重复触发策略 |
+| 2026-12-05 | A2-2 | Review ScheduleAfter 初版；go test -v -race -count=1 ./internal/scheduler/... 现有 8 项通过；临时 overlay 竞态测试验证到期执行一次，两项停机用例失败 | 队列满时 Background 无法取消入队等待，释放 Worker 后任务仍执行；Stop 可早于定时 goroutine 清理返回 | 修复两段等待的取消与退出同步，补充回归验证 |
+| 2026-12-05 | A2-2 | 复查 ScheduleAfter；现有 8 个竞态测试及临时测试中的到期执行、两项停机回归、Start 前和 Stop 后调用均通过 | 并发 ScheduleAfter/Stop 检出 isWorking 读写竞争以及 scheduleWg.Add/Wait 排序问题 | 让运行状态检查与登记受同一把锁保护，复验并发停机 |
+| 2026-12-05 | A2-2 | ScheduleAfter 复验通过；现有 8 个竞态测试及 5 项临时测试通过，并发停机用例以 -race -count=100 复跑通过 | 状态检查与 Add 共用 workLock，保证已接受任务先登记再等待；defer 按逆序执行，先停止定时器再 Done | 补齐仓库回归测试，明确周期触发语义 |
 
 > 日期使用本地实际日期；日志只写真实发生的事。随着记录变多，可将旧记录归档到 `docs/learning-log/`，但本节必须保留最近记录和归档链接。
 
