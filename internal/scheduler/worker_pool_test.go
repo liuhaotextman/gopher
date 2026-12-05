@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -223,6 +226,87 @@ func TestWorkerPoolStopInterruptsRetry(t *testing.T) {
 	}
 	if attempts != 1 {
 		t.Fatalf("task executed %d times, want 1", attempts)
+	}
+}
+
+func TestScheduleAfterRunsOnceOnExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const delay = 10 * time.Second
+
+		pool := NewWorkerPool(1)
+		pool.Start()
+		defer pool.Stop()
+
+		var runs atomic.Int32
+		task := NewTask()
+		task.Execute = func(context.Context) error {
+			runs.Add(1)
+			return nil
+		}
+		pool.ScheduleAfter(delay, task)
+
+		// 虚拟时间推进到定时器到期前 1ns，任务不应执行。
+		time.Sleep(delay - time.Nanosecond)
+		synctest.Wait()
+		if got := runs.Load(); got != 0 {
+			t.Fatalf("runs before expiry = %d, want 0", got)
+		}
+		if state := task.State(); state != TaskStatePending {
+			t.Fatalf("task state before expiry = %s, want %s", state, TaskStatePending)
+		}
+
+		// 最后 1ns 到期，定时 goroutine 提交任务，Worker 应执行且仅执行一次。
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if got := runs.Load(); got != 1 {
+			t.Fatalf("runs after expiry = %d, want 1", got)
+		}
+		if state := task.State(); state != TaskStateSuccess {
+			t.Fatalf("task state = %s, want %s", state, TaskStateSuccess)
+		}
+
+		// 再推进一个延迟周期，确认一次性调度不会重复触发。
+		time.Sleep(delay)
+		synctest.Wait()
+		if got := runs.Load(); got != 1 {
+			t.Fatalf("runs after another delay = %d, want 1", got)
+		}
+	})
+}
+
+func TestScheduleAfterConcurrentStop(t *testing.T) {
+	pool := NewWorkerPool(1)
+	pool.Start()
+
+	var runs atomic.Int32
+	task := NewTask()
+	task.Execute = func(context.Context) error {
+		runs.Add(1)
+		return nil
+	}
+
+	gate := make(chan struct{})
+	var calls sync.WaitGroup
+	calls.Add(2)
+	go func() {
+		defer calls.Done()
+		<-gate
+		pool.ScheduleAfter(time.Hour, task)
+	}()
+	go func() {
+		defer calls.Done()
+		<-gate
+		pool.Stop()
+	}()
+
+	close(gate)
+	calls.Wait()
+
+	if state := task.State(); state != TaskStateCancelled {
+		t.Fatalf("task state = %s, want %s", state, TaskStateCancelled)
+	}
+	if got := runs.Load(); got != 0 {
+		t.Fatalf("task executed %d times, want 0", got)
 	}
 }
 

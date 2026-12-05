@@ -21,10 +21,10 @@
 | 当前模块 | A — Task Scheduler |
 | 当前阶段 | A2 — 重试、退避、超时与定时调度 |
 | 当前任务 | A2-2 — 基础定时调度（明确时间语义与重复触发策略） |
-| 任务状态 | 进行中：ScheduleAfter 已通过复验，周期调度待设计 |
-| 最近验证 | `go test -v -race -count=1 ./internal/scheduler/...`（现有 8 项通过）；5 项临时 ScheduleAfter 测试通过，并发停机用例以 `-race -count=100` 复跑通过 |
+| 任务状态 | 进行中：ScheduleEvery 采用 Fixed Rate，待设计上一轮重试的取消 |
+| 最近验证 | `go test -v -race -count=1 ./internal/scheduler/...`（10 项通过）；`go test -race -run '^TestScheduleAfter' -count=100 ./internal/scheduler/...`（通过） |
 | 当前阻塞 | 无 |
-| 下次进入时第一步 | 把 ScheduleAfter 的到期执行和并发停机用例补入仓库测试，再用间隔 100ms、执行耗时 250ms 的例子选择周期调度语义。 |
+| 下次进入时第一步 | 推演新 tick 取消上一轮与 Worker 开始旧重试同时发生时，如何保证只允许一方取得执行权。 |
 
 > **注意**：上面是默认起点，并不意味着仓库已初始化。每次开始都要核对实际文件和 `git status --short`。
 
@@ -106,17 +106,14 @@
 
 **本次范围**：
 - 定义调度接口或调度器（如 `ScheduleAfter(delay, task)` 一次性延迟执行、`ScheduleEvery(interval, taskFn)` 周期性任务）。
-- 明确周期调度语义（如固定间隔 Fixed Delay vs 固定频率 Fixed Rate；上一次执行尚未结束时下一次是否跳过或堆积）。
+- 周期调度采用 Fixed Rate。若上一轮仍可取消重试，则取消旧轮并安排新轮；旧重试已开始时的处理策略待确认。
 - 生命周期联动：池子 `Stop()` 时能及时停止所有定时调度器，不泄漏 Timer/Ticker 或 Goroutine。
 - 单元测试：验证延迟执行精度窗口、周期触发次数、以及停机后不再产生新触发。
 
 **明确不做**：完整的 Unix Cron 表达式解析器（除非你特别想挑战）、持久化存储（留给 A3-1）。
 
 **先思考**：
-1. 对于周期性任务（比如每 100ms 跑一次统计），如果某一次执行慢了，跑了 250ms：
-   - **Fixed Rate（固定频率，如原生 `time.Ticker`）**：可能会在上一次还没跑完时又触发一次，甚至在队列里积压多个相同任务；
-   - **Fixed Delay（固定延迟）**：必须等上一次执行完毕后，再等 100ms 才安排下一次；
-   你倾向于哪种语义？各自适合什么业务场景？
+1. 新 tick 要取消上一轮重试，如果 Worker 同时尝试开始旧重试，如何保证这两个动作只有一个成功？
 2. 周期任务每次触发提交给 `WorkerPool` 时，可以直接反复提交**同一个 `*Task` 指针**吗？为什么？（提示：想想我们 A1-1 写的 `Task` 状态机和终态！）
 
 **验收标准**：
@@ -141,6 +138,9 @@
 | 2026-12-05 | A2-2 | Review ScheduleAfter 初版；go test -v -race -count=1 ./internal/scheduler/... 现有 8 项通过；临时 overlay 竞态测试验证到期执行一次，两项停机用例失败 | 队列满时 Background 无法取消入队等待，释放 Worker 后任务仍执行；Stop 可早于定时 goroutine 清理返回 | 修复两段等待的取消与退出同步，补充回归验证 |
 | 2026-12-05 | A2-2 | 复查 ScheduleAfter；现有 8 个竞态测试及临时测试中的到期执行、两项停机回归、Start 前和 Stop 后调用均通过 | 并发 ScheduleAfter/Stop 检出 isWorking 读写竞争以及 scheduleWg.Add/Wait 排序问题 | 让运行状态检查与登记受同一把锁保护，复验并发停机 |
 | 2026-12-05 | A2-2 | ScheduleAfter 复验通过；现有 8 个竞态测试及 5 项临时测试通过，并发停机用例以 -race -count=100 复跑通过 | 状态检查与 Add 共用 workLock，保证已接受任务先登记再等待；defer 按逆序执行，先停止定时器再 Done | 补齐仓库回归测试，明确周期触发语义 |
+| 2026-12-05 | A2-2 | 仓库加入 ScheduleAfter 到期仅执行一次和并发停机测试；完整竞态测试 10 项通过，两项新增测试以 -race -count=100 复跑通过 | 用 synctest 验证到期边界；并发用例等待两个调用返回后检查取消状态与执行次数 | 明确 ScheduleEvery 的触发语义及完成判定 |
+| 2026-12-05 | A2-2 | 选定 ScheduleEvery 采用 Fixed Rate，忙时跳过；本轮为设计讨论 | 触发时点由固定节拍决定，忙时会少执行若干轮 | 明确忙时状态，设计慢任务与停机测试 |
+| 2026-12-05 | A2-2 | 决定 Fixed Rate 的新 tick 可替换仍在等待重试的上一轮；本轮为设计讨论 | 取消需要影响旧轮的重试等待及执行入口；池级 stopCtx 不能用于单轮取消 | 明确重试已开始时的策略，设计取消与执行的并发验证 |
 
 > 日期使用本地实际日期；日志只写真实发生的事。随着记录变多，可将旧记录归档到 `docs/learning-log/`，但本节必须保留最近记录和归档链接。
 
@@ -156,6 +156,8 @@
 | D-006 | 2026-11-23 | WorkerPool.Stop() 在修改状态后释放锁，在锁外执行 wg.Wait() | 避免外部 Submit 协程在 Pool 优雅排空期间被阻塞在 RLock 上数秒，确保关闭请求能够瞬间 Fail-Fast |
 | D-007 | 2026-11-26 | `SubmitWithContext` 持 `RLock` 进入阻塞 `select`，`Stop` 在写锁临界区内关闭 `taskChan` | 彻底消除“先检查状态解锁、再向已关闭 channel 写入”的并发夹缝 Panic；代价是若 `Submit` 传入无超时 Context 且队列满，Stop 需等待其入队完成 |
 | D-008 | 2026-12-04 | 重试引入 `TaskStateRetrying` 状态，通过异步定时器 + `stopCtx`/`retryWg` 重新入队，超时采用协程式 `WithTimeout` | 不阻塞 Worker 协程消费其他任务，且保证 `Stop()` 时能立刻中断退避并零泄漏退出；代价是任务业务代码需自觉响应 `ctx.Done()` |
+| D-009 | 2026-12-05 | ScheduleEvery 使用 Fixed Rate，上一轮未完成时跳过该 tick | 保持固定触发节拍，避免同一周期任务重叠和积压；繁忙时会减少执行次数 |
+| D-010 | 2026-12-05 | 细化 D-009：新 tick 可以取消仍在等待重试的上一轮，再安排新轮 | 优先处理新一轮，代价是旧轮可能放弃剩余重试；需要协调单轮取消与 Worker 开始执行 |
 
 ## 7. 待解决问题 / 停车场
 
