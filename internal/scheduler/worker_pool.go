@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+var errPoolNotRunning = errors.New("worker pool is not running")
+
 type WorkerPool struct {
 	workerNum  int
 	taskChan   chan *Task
@@ -34,10 +36,14 @@ func NewWorkerPool(workerNum int) *WorkerPool {
 	}
 }
 
+// Start launches the workers once. Calls after Stop have no effect.
 func (p *WorkerPool) Start() {
 	p.workLock.Lock()
 	defer p.workLock.Unlock()
 
+	if p.isWorking || p.stopCtx.Err() != nil {
+		return
+	}
 	p.isWorking = true
 	for i := 0; i < p.workerNum; i++ {
 		p.wg.Add(1)
@@ -80,7 +86,8 @@ func (p *WorkerPool) runTask(task *Task) {
 	}
 	if err := task.Execute(ctx); err != nil {
 		task.Error = err
-		if task.RetryCount >= task.MaxRetries {
+		_, retryCount := task.Status()
+		if retryCount >= task.MaxRetries {
 			_ = task.TransitionTo(TaskStateFailed)
 			return
 		}
@@ -96,7 +103,6 @@ func (p *WorkerPool) retrySubmit(task *Task) {
 	if err := task.TransitionTo(TaskStateRetrying); err != nil {
 		return
 	}
-	task.RetryCount++
 	waitCtx := p.stopCtx
 	if task.roundCtx != nil {
 		waitCtx = task.roundCtx
@@ -110,16 +116,17 @@ func (p *WorkerPool) retrySubmit(task *Task) {
 		select {
 		case <-timer.C:
 			if err := p.SubmitWithContext(waitCtx, task); err != nil {
-				_ = task.TransitionTo(TaskStateCancelled)
+				task.cancelUnstarted(nil)
 			}
 		case <-waitCtx.Done():
-			_ = task.TransitionTo(TaskStateCancelled)
+			task.cancelUnstarted(nil)
 		}
 	}()
 }
 
 func (p *WorkerPool) delay(task *Task) time.Duration {
-	delay := task.BaseDelay * (1 << uint(task.RetryCount-1))
+	_, retryCount := task.Status()
+	delay := task.BaseDelay * (1 << uint(retryCount-1))
 	if delay <= 0 {
 		return 0
 	}
@@ -132,9 +139,9 @@ func (p *WorkerPool) delay(task *Task) time.Duration {
 
 func (p *WorkerPool) ScheduleAfter(delay time.Duration, task *Task) {
 	p.workLock.Lock()
-	if p.isWorking == false {
-		_ = task.TransitionTo(TaskStateCancelled)
+	if !p.isWorking || p.stopCtx.Err() != nil {
 		p.workLock.Unlock()
+		task.cancelUnstarted(nil)
 		return
 	}
 
@@ -149,10 +156,10 @@ func (p *WorkerPool) ScheduleAfter(delay time.Duration, task *Task) {
 		select {
 		case <-timer.C:
 			if err := p.SubmitWithContext(p.stopCtx, task); err != nil {
-				_ = task.TransitionTo(TaskStateCancelled)
+				task.cancelUnstarted(nil)
 			}
 		case <-p.stopCtx.Done():
-			_ = task.TransitionTo(TaskStateCancelled)
+			task.cancelUnstarted(nil)
 		}
 	}()
 }
@@ -175,7 +182,7 @@ func (p *WorkerPool) ScheduleEvery(interval time.Duration, newTask func() *Task)
 	}
 
 	p.workLock.Lock()
-	if !p.isWorking {
+	if !p.isWorking || p.stopCtx.Err() != nil {
 		p.workLock.Unlock()
 		return func() {}
 	}
@@ -206,10 +213,10 @@ func (p *WorkerPool) runSchedule(ctx context.Context, interval time.Duration, ne
 		prevCancel context.CancelFunc
 	)
 	defer func() {
-		if prevCancel != nil {
+		if prev != nil {
+			prev.cancelUnstarted(nil)
 			prevCancel()
 		}
-		cancelUnstartedTask(prev)
 	}()
 
 	for {
@@ -220,22 +227,12 @@ func (p *WorkerPool) runSchedule(ctx context.Context, interval time.Duration, ne
 		}
 
 		if prev != nil {
-			switch prev.State() {
-			case TaskStateRunning:
+			if prev.cancelUnstarted(nil) == TaskStateRunning {
 				// Fixed Rate：上一轮还在执行，跳过本 tick，不重叠执行。
 				continue
-			case TaskStatePending, TaskStateRetrying:
-				if err := prev.TransitionTo(TaskStateCancelled); err != nil &&
-					prev.State() == TaskStateRunning {
-					// Worker 在状态检查与转换之间抢到了执行权。
-					continue
-				}
 			}
-			// 旧轮已取消或已进入终态，释放它的轮次上下文。
-			if prevCancel != nil {
-				prevCancel()
-				prevCancel = nil
-			}
+			prevCancel()
+			prev, prevCancel = nil, nil
 		}
 
 		task := newTask()
@@ -247,42 +244,31 @@ func (p *WorkerPool) runSchedule(ctx context.Context, interval time.Duration, ne
 		prev, prevCancel = task, roundCancel
 
 		if err := p.SubmitWithContext(roundCtx, task); err != nil {
-			// 调度已取消或池已停止；任务已被 SubmitWithContext 置为 Cancelled。
-			roundCancel()
-			prev, prevCancel = nil, nil
+			return
 		}
-	}
-}
-
-// cancelUnstartedTask 只取消尚未开始执行的轮次；
-// Running 中的任务无法安全中断，只能等它自己结束。
-func cancelUnstartedTask(task *Task) {
-	if task == nil {
-		return
-	}
-	switch task.State() {
-	case TaskStatePending, TaskStateRetrying:
-		_ = task.TransitionTo(TaskStateCancelled)
 	}
 }
 
 func (p *WorkerPool) SubmitWithContext(ctx context.Context, task *Task) error {
 	p.workLock.RLock()
 	defer p.workLock.RUnlock()
-	if !p.isWorking {
-		return errors.New("worker pool is not running")
+	if !p.isWorking || p.stopCtx.Err() != nil {
+		return errPoolNotRunning
 	}
 
 	select {
 	case p.taskChan <- task:
 		return nil
+	case <-p.stopCtx.Done():
+		return errPoolNotRunning
 	case <-ctx.Done():
-		task.Error = ctx.Err()
-		_ = task.TransitionTo(TaskStateCancelled)
-		return ctx.Err()
+		err := ctx.Err()
+		task.cancelUnstarted(err)
+		return err
 	}
 }
 
+// Stop wakes blocked submitter and waits for accepted work and scheduling to finish.
 func (p *WorkerPool) Stop() {
 	p.stopCancel()
 

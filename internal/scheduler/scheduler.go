@@ -60,8 +60,8 @@ type Task struct {
 	mu         sync.RWMutex
 	Timeout    time.Duration
 	MaxRetries int
-	RetryCount int
 	BaseDelay  time.Duration
+	retryCount int
 	// roundCtx 仅由周期调度设置，用于取消该轮的重试退避；
 	// 普通提交的任务为 nil，退避只受 pool.Stop 影响。
 	roundCtx context.Context
@@ -78,9 +78,15 @@ func NewTask() *Task {
 }
 
 func (t *Task) State() TaskState {
+	state, _ := t.Status()
+	return state
+}
+
+// Status returns the task state and retry count from the same point in time.
+func (t *Task) Status() (state TaskState, retryCount int) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.state
+	return t.state, t.retryCount
 }
 
 func (t *Task) TransitionTo(target TaskState) error {
@@ -93,10 +99,32 @@ func (t *Task) TransitionTo(target TaskState) error {
 	if !slices.Contains(targetTransitions, target) {
 		return fmt.Errorf("task transition target %s is not valid", target)
 	}
+	if target == TaskStateRetrying {
+		t.retryCount++
+	}
+	t.setStateLocked(target)
+	return nil
+}
+
+// cancelUnstarted cancels a pending task or retry and returns the resulting state.
+func (t *Task) cancelUnstarted(err error) TaskState {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch t.state {
+	case TaskStatePending, TaskStateRetrying:
+		if err != nil {
+			t.Error = err
+		}
+		t.setStateLocked(TaskStateCancelled)
+	}
+	return t.state
+}
+
+func (t *Task) setStateLocked(target TaskState) {
 	t.state = target
 	t.UpdatedAt = time.Now()
-	if slices.Contains([]TaskState{TaskStateSuccess, TaskStateFailed, TaskStateCancelled}, target) {
-		t.FinishedAt = time.Now()
+	switch target {
+	case TaskStateSuccess, TaskStateFailed, TaskStateCancelled:
+		t.FinishedAt = t.UpdatedAt
 	}
-	return nil
 }

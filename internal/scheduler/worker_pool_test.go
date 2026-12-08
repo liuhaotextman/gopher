@@ -39,6 +39,85 @@ func TestWorkerPool(t *testing.T) {
 	}
 }
 
+func TestWorkerPoolCannotRestartAfterStop(t *testing.T) {
+	pool := NewWorkerPool(1)
+	pool.Start()
+	pool.Stop()
+	pool.Start()
+	defer pool.Stop()
+
+	task := NewTask()
+	task.Execute = func(context.Context) error { return nil }
+	if err := pool.SubmitWithContext(context.Background(), task); !errors.Is(err, errPoolNotRunning) {
+		t.Fatalf("submit after Stop and Start = %v, want %v", err, errPoolNotRunning)
+	}
+}
+
+func TestWorkerPoolStopUnblocksSubmitAndDrainsQueue(t *testing.T) {
+	pool := NewWorkerPool(1)
+	pool.Start()
+	defer pool.Stop()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	releaseWorker := sync.OnceFunc(func() { close(release) })
+	defer releaseWorker()
+
+	running := NewTask()
+	running.Execute = func(context.Context) error {
+		close(started)
+		<-release
+		return nil
+	}
+	if err := pool.SubmitWithContext(context.Background(), running); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	queued := NewTask()
+	queued.Execute = func(context.Context) error { return nil }
+	if err := pool.SubmitWithContext(context.Background(), queued); err != nil {
+		t.Fatal(err)
+	}
+
+	rejected := NewTask()
+	rejected.Execute = func(context.Context) error { return nil }
+	submitted := make(chan error, 1)
+	go func() { submitted <- pool.SubmitWithContext(context.Background(), rejected) }()
+	waitForCondition(t, func() bool {
+		// With the queue full, a held read lock means Submit is waiting for a slot.
+		if pool.workLock.TryLock() {
+			pool.workLock.Unlock()
+			return false
+		}
+		return true
+	})
+
+	stopped := make(chan struct{})
+	go func() {
+		pool.Stop()
+		close(stopped)
+	}()
+	select {
+	case err := <-submitted:
+		if !errors.Is(err, errPoolNotRunning) {
+			t.Fatalf("blocked submit = %v, want %v", err, errPoolNotRunning)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not unblock Submit while the queue was full")
+	}
+
+	releaseWorker()
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not finish after the worker was released")
+	}
+	if state := queued.State(); state != TaskStateSuccess {
+		t.Fatalf("queued task state = %s, want Success", state)
+	}
+}
+
 func TestWorkerPoolPanic(t *testing.T) {
 	workerNum := 1
 	workerPool := NewWorkerPool(workerNum)
@@ -154,8 +233,8 @@ func TestWorkerPoolRetrySuccess(t *testing.T) {
 	if attempts != 2 {
 		t.Fatalf("task executed %d times, want 2", attempts)
 	}
-	if task.RetryCount != 1 {
-		t.Fatalf("retry count = %d, want 1", task.RetryCount)
+	if _, retries := task.Status(); retries != 1 {
+		t.Fatalf("retry count = %d, want 1", retries)
 	}
 }
 
@@ -184,8 +263,8 @@ func TestWorkerPoolRetryExhausted(t *testing.T) {
 	if attempts != 3 {
 		t.Fatalf("task executed %d times, want 3", attempts)
 	}
-	if task.RetryCount != 2 {
-		t.Fatalf("retry count = %d, want 2", task.RetryCount)
+	if _, retries := task.Status(); retries != 2 {
+		t.Fatalf("retry count = %d, want 2", retries)
 	}
 	if !errors.Is(task.Error, retryErr) {
 		t.Fatalf("task error = %v, want %v", task.Error, retryErr)
@@ -208,7 +287,16 @@ func TestWorkerPoolStopInterruptsRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	waitForTaskState(t, task, TaskStateRetrying)
+	waitForCondition(t, func() bool {
+		state, retries := task.Status()
+		if state != TaskStateRetrying {
+			return false
+		}
+		if retries != 1 {
+			t.Fatalf("retry count in Retrying = %d, want 1", retries)
+		}
+		return true
+	})
 
 	stopped := make(chan struct{})
 	go func() {
@@ -466,6 +554,47 @@ func TestScheduleEveryStopsWithPool(t *testing.T) {
 			t.Fatalf("runs after Stop = %d, want 1", got)
 		}
 	})
+}
+
+func TestScheduleEveryCancelsTaskRejectedDuringStop(t *testing.T) {
+	pool := NewWorkerPool(1)
+	pool.Start()
+	defer pool.Stop()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	signalEntered := sync.OnceFunc(func() { close(entered) })
+	releaseFactory := sync.OnceFunc(func() { close(release) })
+	defer releaseFactory()
+
+	task := NewTask()
+	task.Execute = func(context.Context) error { return nil }
+	pool.ScheduleEvery(time.Millisecond, func() *Task {
+		signalEntered()
+		<-release
+		return task
+	})
+	<-entered
+
+	stopped := make(chan struct{})
+	go func() {
+		pool.Stop()
+		close(stopped)
+	}()
+	waitForCondition(t, func() bool {
+		pool.workLock.RLock()
+		defer pool.workLock.RUnlock()
+		return !pool.isWorking
+	})
+	releaseFactory()
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not finish after the factory was released")
+	}
+	if state := task.State(); state != TaskStateCancelled {
+		t.Fatalf("task state after Stop = %s, want Cancelled", state)
+	}
 }
 
 func TestScheduleEveryReplacesRetryingRound(t *testing.T) {

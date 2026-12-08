@@ -22,9 +22,9 @@
 | 当前阶段 | A3 — 持久化与重启恢复 |
 | 当前任务 | A3-1 — 持久化与重启恢复（先定恢复语义） |
 | 任务状态 | A3-1 未开始（A2-2 已完成并通过验收） |
-| 最近验证 | `go test -v -race -count=1 ./internal/scheduler/...`（16 项通过，5.3s）；`go test -race -run 'ScheduleEvery|SkipsCancelled' -count=100 ./internal/scheduler/...`（通过，21.4s）；`go vet ./...`、`go test -race -count=1 ./...` 通过 |
+| 最近验证 | `go test -race -count=1 ./...`、`go vet ./...` 和 Scheduler 停机、重试、调度用例的 100 轮竞态复跑通过。 |
 | 当前阻塞 | 无 |
-| 下次进入时第一步 | 回答 A3-1 的三个问题：持久化什么、重启后恢复哪些状态、重复执行如何避免或接受，再选存储格式。 |
+| 下次进入时第一步 | 写出 A3-1 的恢复表，逐一说明 Pending、Running、Retrying 和终态如何处理、需要保存哪些字段，再选存储格式。 |
 
 > **注意**：上面是默认起点，并不意味着仓库已初始化。每次开始都要核对实际文件和 `git status --short`。
 
@@ -144,6 +144,8 @@
 | 2026-12-05 | A2-2 | 选定 ScheduleEvery 采用 Fixed Rate，忙时跳过；本轮为设计讨论 | 触发时点由固定节拍决定，忙时会少执行若干轮 | 明确忙时状态，设计慢任务与停机测试 |
 | 2026-12-05 | A2-2 | 决定 Fixed Rate 的新 tick 可替换仍在等待重试的上一轮；本轮为设计讨论 | 取消需要影响旧轮的重试等待及执行入口；池级 stopCtx 不能用于单轮取消 | 明确重试已开始时的策略，设计取消与执行的并发验证 |
 | 2026-12-08 | A2-2 | 实现 `ScheduleEvery`（Fixed Rate、每轮工厂新建 Task、取消未开始旧轮、Running 跳过）；`runTask` 以状态转换作为唯一执行许可；`retrySubmit` 改用每轮 `roundCtx` 并检查 Retrying 转换结果；新增 6 项测试。`go test -v -race -count=1 ./internal/scheduler/...` 16 项通过 (5.3s)；`go test -race -run 'ScheduleEvery|SkipsCancelled' -count=100 ./internal/scheduler/...` 通过 (21.4s)；`go vet ./...`、`go test -race -count=1 ./...` 通过 | 执行许可放在状态机而非 Pool 锁；轮次级取消必须同时替换退避等待与提交 ctx；Fixed Rate 忙时跳过；取消是异步生效；重试前转换失败必须放弃，否则留下无法取消的 timer | A3-1：先定恢复语义与持久化格式 |
+| 2026-12-08 | Scheduler Review | `go test -race -count=1 ./...` 和 `go vet ./...` 通过。通过临时 overlay 运行 `go test -race -count=1 -overlay <overlay.json> -run '^TestReview' ./internal/scheduler`（重启用例与其余用例分两次确认），复现四个边界问题。 | 池停止后再次 Start 可导致提交 panic；队列满时阻塞中的普通提交只响应调用方取消；读取 Retrying 后的 RetryCount 存在竞态；周期工厂在停机期间返回时任务遗留 Pending。均待处理。 | 优先定义停止边界并固定满队列回归场景，再继续 A3-1。 |
+| 2026-12-08 | Scheduler Review 修复 | 修复满队列停机阻塞、停机后再次启动的 panic、重试计数竞态及周期任务被拒后遗留 Pending。新增 3 项回归测试，并让现有重试停机用例检查一致的状态和计数。`go test -race -count=1 ./...`、`go vet ./...`、`go test -race -run 'CannotRestart|UnblocksSubmit|InterruptsRetry|RejectedDuringStop|ScheduleEvery|SkipsCancelled' -count=100 ./internal/scheduler/...` 均通过。 | 停机信号要在等待写锁前发出，等待入队的提交才能释放读锁；状态和重试计数要在同一锁内更新。 | 回到 A3-1 恢复表。 |
 
 > 日期使用本地实际日期；日志只写真实发生的事。随着记录变多，可将旧记录归档到 `docs/learning-log/`，但本节必须保留最近记录和归档链接。
 
@@ -163,6 +165,7 @@
 | D-010 | 2026-12-05 | 细化 D-009：新 tick 可以取消仍在等待重试的上一轮，再安排新轮 | 优先处理新一轮，代价是旧轮可能放弃剩余重试；需要协调单轮取消与 Worker 开始执行 |
 | D-011 | 2026-12-08 | 以 `Task.TransitionTo(Running)` 的成败作为唯一执行许可；`ScheduleEvery` 只取消 Pending/Retrying 的旧轮，Running 时跳过 tick | 消除取消与 Worker 启动的双重授权；Running 无法安全中断，跳过保证不重叠；代价是忙时少执行、取消异步生效 |
 | D-012 | 2026-12-08 | `ScheduleEvery(interval, newTask)` 每 tick 由工厂新建 Task 并返回 cancel；重试退避使用轮次级 `roundCtx` | 避免复用终态 Task；轮次取消只影响该轮而不停止整个池；代价是 Task 增加未导出字段，调用方必须保证工厂不复用实例 |
+| D-013 | 2026-12-08 | WorkerPool 单次启动，重复 Start 无操作；Stop 先发出取消信号，再关闭并排空队列 | 阻塞提交可以退出，已入队的普通任务仍会被处理；需要新一轮运行时创建新的池。 |
 
 ## 7. 待解决问题 / 停车场
 
