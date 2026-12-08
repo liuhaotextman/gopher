@@ -310,6 +310,273 @@ func TestScheduleAfterConcurrentStop(t *testing.T) {
 	}
 }
 
+func TestScheduleEveryFixedRate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 10 * time.Second
+
+		pool := NewWorkerPool(1)
+		pool.Start()
+		defer pool.Stop()
+
+		var (
+			runs    atomic.Int32
+			created atomic.Int32
+		)
+		cancel := pool.ScheduleEvery(interval, func() *Task {
+			created.Add(1)
+			task := NewTask()
+			task.Execute = func(context.Context) error {
+				runs.Add(1)
+				return nil
+			}
+			return task
+		})
+		defer cancel()
+
+		time.Sleep(interval - time.Nanosecond)
+		synctest.Wait()
+		if got := runs.Load(); got != 0 {
+			t.Fatalf("runs before first tick = %d, want 0", got)
+		}
+		if got := created.Load(); got != 0 {
+			t.Fatalf("tasks created before first tick = %d, want 0", got)
+		}
+
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if got := runs.Load(); got != 1 {
+			t.Fatalf("runs after first tick = %d, want 1", got)
+		}
+
+		time.Sleep(3 * interval)
+		synctest.Wait()
+		if got := runs.Load(); got != 4 {
+			t.Fatalf("runs after four ticks = %d, want 4", got)
+		}
+		if got := created.Load(); got != 4 {
+			t.Fatalf("tasks created after four ticks = %d, want 4", got)
+		}
+	})
+}
+
+func TestScheduleEverySkipsBusyRound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 10 * time.Second
+
+		pool := NewWorkerPool(1)
+		pool.Start()
+		defer pool.Stop()
+
+		var (
+			runs    atomic.Int32
+			created atomic.Int32
+		)
+		release := make(chan struct{})
+		cancel := pool.ScheduleEvery(interval, func() *Task {
+			created.Add(1)
+			task := NewTask()
+			task.Execute = func(context.Context) error {
+				runs.Add(1)
+				<-release
+				return nil
+			}
+			return task
+		})
+		defer cancel()
+
+		time.Sleep(interval)
+		synctest.Wait()
+		if got := runs.Load(); got != 1 {
+			t.Fatalf("runs after first tick = %d, want 1", got)
+		}
+
+		time.Sleep(2 * interval)
+		synctest.Wait()
+		if got := runs.Load(); got != 1 {
+			t.Fatalf("runs while first round busy = %d, want 1", got)
+		}
+		if got := created.Load(); got != 1 {
+			t.Fatalf("tasks created while busy = %d, want 1", got)
+		}
+
+		close(release)
+		synctest.Wait()
+		if got := runs.Load(); got != 1 {
+			t.Fatalf("runs after release = %d, want 1", got)
+		}
+	})
+}
+
+func TestScheduleEveryCancelHandle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 10 * time.Second
+
+		pool := NewWorkerPool(1)
+		pool.Start()
+		defer pool.Stop()
+
+		var runs atomic.Int32
+		cancel := pool.ScheduleEvery(interval, func() *Task {
+			task := NewTask()
+			task.Execute = func(context.Context) error {
+				runs.Add(1)
+				return nil
+			}
+			return task
+		})
+		cancel()
+
+		time.Sleep(3 * interval)
+		synctest.Wait()
+		if got := runs.Load(); got != 0 {
+			t.Fatalf("runs after cancel = %d, want 0", got)
+		}
+
+		cancel() // 重复调用必须安全。
+	})
+}
+
+func TestScheduleEveryStopsWithPool(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 10 * time.Second
+
+		pool := NewWorkerPool(1)
+		pool.Start()
+
+		var runs atomic.Int32
+		pool.ScheduleEvery(interval, func() *Task {
+			task := NewTask()
+			task.Execute = func(context.Context) error {
+				runs.Add(1)
+				return nil
+			}
+			return task
+		})
+
+		time.Sleep(interval)
+		synctest.Wait()
+		if got := runs.Load(); got != 1 {
+			t.Fatalf("runs after first tick = %d, want 1", got)
+		}
+
+		pool.Stop()
+		time.Sleep(2 * interval)
+		synctest.Wait()
+		if got := runs.Load(); got != 1 {
+			t.Fatalf("runs after Stop = %d, want 1", got)
+		}
+	})
+}
+
+func TestScheduleEveryReplacesRetryingRound(t *testing.T) {
+	const interval = 100 * time.Millisecond
+
+	pool := NewWorkerPool(1)
+	pool.Start()
+	defer pool.Stop()
+
+	var (
+		mu       sync.Mutex
+		tasks    []*Task
+		attempts atomic.Int32
+	)
+	cancel := pool.ScheduleEvery(interval, func() *Task {
+		task := NewTask()
+		task.MaxRetries = 3
+		task.BaseDelay = time.Hour
+		task.Execute = func(context.Context) error {
+			if attempts.Add(1) == 1 {
+				return errors.New("first attempt fails")
+			}
+			return nil
+		}
+		mu.Lock()
+		tasks = append(tasks, task)
+		mu.Unlock()
+		return task
+	})
+	defer cancel()
+
+	waitForCondition(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(tasks) == 1 && tasks[0].State() == TaskStateRetrying
+	})
+	waitForCondition(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(tasks) >= 2 && tasks[1].State() == TaskStateSuccess
+	})
+	cancel()
+
+	mu.Lock()
+	first, second := tasks[0], tasks[1]
+	mu.Unlock()
+
+	if got := first.State(); got != TaskStateCancelled {
+		t.Fatalf("first round state = %s, want %s", got, TaskStateCancelled)
+	}
+	if got := second.State(); got != TaskStateSuccess {
+		t.Fatalf("second round state = %s, want %s", got, TaskStateSuccess)
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("attempts = %d, want 2", got)
+	}
+}
+
+func TestWorkerPoolSkipsCancelledQueuedTask(t *testing.T) {
+	pool := NewWorkerPool(1)
+	pool.Start()
+	defer pool.Stop()
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+	blocker := NewTask()
+	blocker.Execute = func(context.Context) error {
+		close(started)
+		<-release
+		return nil
+	}
+	if err := pool.SubmitWithContext(context.Background(), blocker); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	var runs atomic.Int32
+	task := NewTask()
+	task.Execute = func(context.Context) error {
+		runs.Add(1)
+		return nil
+	}
+	if err := pool.SubmitWithContext(context.Background(), task); err != nil {
+		t.Fatal(err)
+	}
+	if err := task.TransitionTo(TaskStateCancelled); err != nil {
+		t.Fatalf("cancel queued task: %v", err)
+	}
+
+	close(release)
+	pool.Stop()
+
+	if got := runs.Load(); got != 0 {
+		t.Fatalf("cancelled queued task ran %d times, want 0", got)
+	}
+	if got := task.State(); got != TaskStateCancelled {
+		t.Fatalf("task state = %s, want %s", got, TaskStateCancelled)
+	}
+}
+
+func waitForCondition(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met within 2s")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func waitForTaskState(t *testing.T, task *Task, want TaskState) {
 	t.Helper()
 	deadline := time.NewTimer(time.Second)

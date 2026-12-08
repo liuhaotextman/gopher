@@ -62,6 +62,9 @@ type Task struct {
 	MaxRetries int
 	RetryCount int
 	BaseDelay  time.Duration
+	// roundCtx 仅由周期调度设置，用于取消该轮的重试退避；
+	// 普通提交的任务为 nil，退避只受 pool.Stop 影响。
+	roundCtx context.Context
 }
 
 func NewTask() *Task {

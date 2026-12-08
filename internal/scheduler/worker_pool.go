@@ -65,7 +65,13 @@ func (p *WorkerPool) runTask(task *Task) {
 	if task.Execute == nil {
 		return
 	}
-	_ = task.TransitionTo(TaskStateRunning)
+	// 状态机是唯一的执行许可：取消方与 Worker 竞争同一轮时，
+	// 只有成功转到 Running 的一方可以执行；失败说明任务已被取消，
+	// 或同一实例被重复提交。
+	err := task.TransitionTo(TaskStateRunning)
+	if err != nil {
+		return
+	}
 	ctx := context.Background()
 	if task.Timeout > 0 {
 		var cancel context.CancelFunc
@@ -78,27 +84,35 @@ func (p *WorkerPool) runTask(task *Task) {
 			_ = task.TransitionTo(TaskStateFailed)
 			return
 		}
-		p.retrySubmit(ctx, task)
+		p.retrySubmit(task)
 		return
 	}
 	_ = task.TransitionTo(TaskStateSuccess)
 }
 
-func (p *WorkerPool) retrySubmit(ctx context.Context, task *Task) {
-	p.retryWg.Add(1)
+func (p *WorkerPool) retrySubmit(task *Task) {
+	// 先取得 Retrying 状态再安排退避：若新 tick 或 Stop 已经取消该轮，
+	// 这里必须放弃，不能启动一个无人取消的定时器。
+	if err := task.TransitionTo(TaskStateRetrying); err != nil {
+		return
+	}
 	task.RetryCount++
-	_ = task.TransitionTo(TaskStateRetrying)
+	waitCtx := p.stopCtx
+	if task.roundCtx != nil {
+		waitCtx = task.roundCtx
+	}
 	delay := p.delay(task)
+	p.retryWg.Add(1)
 	timer := time.NewTimer(delay)
 	go func() {
 		defer p.retryWg.Done()
 		defer timer.Stop()
 		select {
 		case <-timer.C:
-			if err := p.SubmitWithContext(p.stopCtx, task); err != nil {
+			if err := p.SubmitWithContext(waitCtx, task); err != nil {
 				_ = task.TransitionTo(TaskStateCancelled)
 			}
-		case <-p.stopCtx.Done():
+		case <-waitCtx.Done():
 			_ = task.TransitionTo(TaskStateCancelled)
 		}
 	}()
@@ -141,6 +155,115 @@ func (p *WorkerPool) ScheduleAfter(delay time.Duration, task *Task) {
 			_ = task.TransitionTo(TaskStateCancelled)
 		}
 	}()
+}
+
+// ScheduleEvery 以固定节拍（Fixed Rate）重复执行任务，直到 cancel 或 pool.Stop。
+//
+// 每个 tick 调用 newTask 生成一个全新的 *Task，调用方不得跨轮次复用实例：
+// 上一轮结束时已进入终态，旧指针无法再转回 Running。
+// 上一轮仍在执行时跳过该 tick；上一轮尚未开始（Pending/Retrying）时，
+// 取消旧轮并由新轮替换。第一次触发发生在 interval 之后。
+// cancel 只取消调度上下文，当前轮的清理由调度 goroutine 完成，
+// 因此不是“调用返回即已取消”的同步语义；池未运行时返回空 cancel。
+// interval 必须为正，newTask 不能为 nil。
+func (p *WorkerPool) ScheduleEvery(interval time.Duration, newTask func() *Task) (cancel func()) {
+	if interval <= 0 {
+		panic("scheduler: non-positive interval for ScheduleEvery")
+	}
+	if newTask == nil {
+		panic("scheduler: nil task factory for ScheduleEvery")
+	}
+
+	p.workLock.Lock()
+	if !p.isWorking {
+		p.workLock.Unlock()
+		return func() {}
+	}
+	p.scheduleWg.Add(1)
+	p.workLock.Unlock()
+
+	ctx, cancelCtx := context.WithCancel(p.stopCtx)
+	var once sync.Once
+	cancel = func() {
+		once.Do(cancelCtx)
+	}
+
+	go func() {
+		defer p.scheduleWg.Done()
+		defer cancelCtx()
+		p.runSchedule(ctx, interval, newTask)
+	}()
+
+	return cancel
+}
+
+func (p *WorkerPool) runSchedule(ctx context.Context, interval time.Duration, newTask func() *Task) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	var (
+		prev       *Task
+		prevCancel context.CancelFunc
+	)
+	defer func() {
+		if prevCancel != nil {
+			prevCancel()
+		}
+		cancelUnstartedTask(prev)
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		if prev != nil {
+			switch prev.State() {
+			case TaskStateRunning:
+				// Fixed Rate：上一轮还在执行，跳过本 tick，不重叠执行。
+				continue
+			case TaskStatePending, TaskStateRetrying:
+				if err := prev.TransitionTo(TaskStateCancelled); err != nil &&
+					prev.State() == TaskStateRunning {
+					// Worker 在状态检查与转换之间抢到了执行权。
+					continue
+				}
+			}
+			// 旧轮已取消或已进入终态，释放它的轮次上下文。
+			if prevCancel != nil {
+				prevCancel()
+				prevCancel = nil
+			}
+		}
+
+		task := newTask()
+		if task == nil {
+			continue
+		}
+		roundCtx, roundCancel := context.WithCancel(ctx)
+		task.roundCtx = roundCtx
+		prev, prevCancel = task, roundCancel
+
+		if err := p.SubmitWithContext(roundCtx, task); err != nil {
+			// 调度已取消或池已停止；任务已被 SubmitWithContext 置为 Cancelled。
+			roundCancel()
+			prev, prevCancel = nil, nil
+		}
+	}
+}
+
+// cancelUnstartedTask 只取消尚未开始执行的轮次；
+// Running 中的任务无法安全中断，只能等它自己结束。
+func cancelUnstartedTask(task *Task) {
+	if task == nil {
+		return
+	}
+	switch task.State() {
+	case TaskStatePending, TaskStateRetrying:
+		_ = task.TransitionTo(TaskStateCancelled)
+	}
 }
 
 func (p *WorkerPool) SubmitWithContext(ctx context.Context, task *Task) error {
