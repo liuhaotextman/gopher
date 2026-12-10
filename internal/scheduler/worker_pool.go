@@ -46,14 +46,12 @@ func (p *WorkerPool) Start() {
 	}
 	p.isWorking = true
 	for i := 0; i < p.workerNum; i++ {
-		p.wg.Add(1)
 
-		go func() {
-			defer p.wg.Done()
+		p.wg.Go(func() {
 			for task := range p.taskChan {
 				p.runTask(task)
 			}
-		}()
+		})
 	}
 }
 

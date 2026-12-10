@@ -19,7 +19,7 @@ func TestWorkerPool(t *testing.T) {
 
 	taskNum := 10
 	tasks := make([]*Task, taskNum)
-	for i := 0; i < taskNum; i++ {
+	for i := range taskNum {
 		tasks[i] = NewTask()
 		tasks[i].Execute = func(ctx context.Context) error {
 			time.Sleep(20 * time.Millisecond)
@@ -32,7 +32,7 @@ func TestWorkerPool(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	for i := 0; i < taskNum; i++ {
+	for i := range taskNum {
 		if tasks[i].State() != TaskStateSuccess && tasks[i].State() != TaskStateFailed {
 			t.Errorf("tasks[%d] never run...", i)
 		}
