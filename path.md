@@ -18,13 +18,13 @@
 
 | 字段 | 当前值 |
 |---|---|
-| 当前模块 | A — Task Scheduler |
-| 当前阶段 | A3 — 持久化与重启恢复 |
-| 当前任务 | A3-1 — 持久化与重启恢复（先定恢复语义） |
-| 任务状态 | A3-1 未开始（A2-2 已完成并通过验收） |
-| 最近验证 | `go test -race -count=1 ./...`、`go vet ./...` 和 Scheduler 停机、重试、调度用例的 100 轮竞态复跑通过。 |
+| 当前模块 | B — Mini Redis（A 暂停于 A3-1） |
+| 当前阶段 | B1 — TCP 服务与 RESP 协议 |
+| 当前任务 | B1-1 — TCP Server：连接生命周期、读写边界、优雅退出 |
+| 任务状态 | B1-1 未开始（A2-2 已完成并通过验收，A3-1 断点已保存） |
+| 最近验证 | 2026-12-08：`go test -race -count=1 ./...`、`go vet ./...` 和 Scheduler 100 轮竞态复跑通过（B 模块尚无代码）。 |
 | 当前阻塞 | 无 |
-| 下次进入时第一步 | 写出 A3-1 的恢复表，逐一说明 Pending、Running、Retrying 和终态如何处理、需要保存哪些字段，再选存储格式。 |
+| 下次进入时第一步 | 明确 B1-1 TCP Server 在优雅退出时对阻塞 `Read` 与在途请求的收尾策略，再建立 `internal/miniredis` 与基础连接测试。 |
 
 > **注意**：上面是默认起点，并不意味着仓库已初始化。每次开始都要核对实际文件和 `git status --short`。
 
@@ -32,8 +32,8 @@
 
 | 模块 | 当前状态 | 验收重点 |
 |---|---|---|
-| A. Task Scheduler | 进行中 (A2-2 完成) | 有界并发、任务生命周期、重试、恢复与压测 |
-| B. Mini Redis | 未开始 | TCP/RESP、KV/TTL、持久化及并发安全 |
+| A. Task Scheduler | 暂停 (A2-2 完成，断点在 A3-1) | 有界并发、任务生命周期、重试、恢复与压测 |
+| B. Mini Redis | 进行中 (B1-1 未开始) | TCP/RESP、KV/TTL、持久化及并发安全 |
 | C. Mini MQ | 未开始 | ACK、重复投递、日志、消费组与背压 |
 | D. API Gateway | 未开始 | 代理、路由、负载均衡、超时/限流/熔断 |
 | E. Mini Monitor | 未开始 | 指标、时序存储、窗口聚合、告警 |
@@ -101,31 +101,33 @@
 
 ## 4. 当前小任务卡
 
-> A2-2 已按验收标准完成，验证证据见 2026-12-08 学习日志；任务卡切换到 A3-1。
+> **暂停模块断点（A. Task Scheduler）**：A2-2 与 Review 修复已完成并通过验收（见 2026-12-08 日志）；A3-1（持久化与重启恢复）未开始，恢复前需先定 Pending / Running / Retrying / 终态恢复表、待保存字段及存储格式，再做故障注入测试。
+>
+> **当前激活任务卡**：已按 D-014 切换到 **B1-1**。
 
-**任务 ID**：A3-1  
-**目标**：让已接受的任务在进程崩溃/重启后不丢失（至少达到明确声明的语义），并用故障注入证明恢复行为。
+**任务 ID**：B1-1  
+**目标**：在 `internal/miniredis` 实现最小可运行的 TCP Server，明确连接生命周期、读写边界与优雅退出行为。
 
 **本次范围**：
-- 选定最小持久化形式（append-only 任务日志或状态快照），记录任务标识与关键状态。
-- 明确恢复矩阵：Pending / Running / Retrying / 终态在重启后分别如何处理。
-- 启动时重建可恢复任务并重新入队；不改写已有状态机与调度语义。
-- 测试：写入后模拟重启（新建池读取同一存储）验证恢复数量与状态；故障注入覆盖空文件、损坏尾部、写到一半。
+- 在 `127.0.0.1` 启动 TCP 监听（支持随机端口 `:0` 便于测试），管理接入连接的生命周期。
+- 定义单个连接的最小交互边界（例如基于行或固定测试回显/帧读取，仅用于验证连接收发与边界，暂不做 RESP）。
+- 明确服务端启动、接受连接、连接读写超时/上下文取消、优雅退出及资源清理（`Listener` 关闭、活跃连接登记与等待）。
+- 测试：多客户端并发收发、客户端主动断开、服务端优雅退出不阻塞且无 Goroutine 泄漏。
 
-**明确不做**：分布式共享存储、多实例并发写同一日志（留给 A4）、恰好一次执行。
+**明确不做**：RESP 协议解析/编码（留给 B1-2）、KV 数据结构与命令分发（留给 B2-1）、TTL 与持久化（留给 B2-2 / B3-1）。
 
 **先思考**：
-1. 任务定义（函数）无法直接序列化，重启后靠什么标识找回可执行逻辑？
-2. Running 中的任务在崩溃后应该重跑还是标记失败？这对应哪种投递语义？
-3. 日志写到一半崩溃，恢复时如何判断最后一条是否完整？
+1. 服务端触发优雅退出时，如果有客户端连接正阻塞在 `conn.Read()` 上不发数据也不断开，怎样既不无限卡死等待，又尽量让正在处理中的请求完成收尾？
+2. `Listener.Accept()` 阻塞期间调用 `Listener.Close()` 会返回什么错误？如何区分“主动关闭引发的正常退出”和“临时/异常 Accept 错误”？
+3. 服务端停止时，活跃连接集合（map/waitgroup）的登记与删除如何避免和 `Close()`/`Wait()` 发生竞态或遗漏？
 
 **验收标准**：
-- [ ] 重启后未完成任务被恢复，终态任务不被重跑。
-- [ ] 损坏尾部不会导致启动失败或错误恢复。
-- [ ] 单元测试通过 `go test -v -race ./internal/scheduler/...`。
+- [ ] 支持并发客户端连接与正常读写关闭。
+- [ ] 服务端优雅退出后不再接收新连接，阻塞中的空闲连接能被及时打断并退出。
+- [ ] 单元测试通过 `go test -v -race ./internal/miniredis/...` 且无 Goroutine 泄漏。
 
-**验证命令**：`go test -v -race ./internal/scheduler/...`（待运行）  
-**下一任务候选**：A4-1 — 多 Worker 领取、租约、心跳与超时重新派发。
+**验证命令**：`go test -v -race ./internal/miniredis/...`、`go vet ./...`（待创建包后运行）  
+**下一任务候选**：B1-2 — RESP 协议子集解析/编码，处理半包、粘包和非法输入。
 
 ## 5. 学习日志（只追加，不覆盖历史）
 
@@ -146,6 +148,7 @@
 | 2026-12-08 | A2-2 | 实现 `ScheduleEvery`（Fixed Rate、每轮工厂新建 Task、取消未开始旧轮、Running 跳过）；`runTask` 以状态转换作为唯一执行许可；`retrySubmit` 改用每轮 `roundCtx` 并检查 Retrying 转换结果；新增 6 项测试。`go test -v -race -count=1 ./internal/scheduler/...` 16 项通过 (5.3s)；`go test -race -run 'ScheduleEvery|SkipsCancelled' -count=100 ./internal/scheduler/...` 通过 (21.4s)；`go vet ./...`、`go test -race -count=1 ./...` 通过 | 执行许可放在状态机而非 Pool 锁；轮次级取消必须同时替换退避等待与提交 ctx；Fixed Rate 忙时跳过；取消是异步生效；重试前转换失败必须放弃，否则留下无法取消的 timer | A3-1：先定恢复语义与持久化格式 |
 | 2026-12-08 | Scheduler Review | `go test -race -count=1 ./...` 和 `go vet ./...` 通过。通过临时 overlay 运行 `go test -race -count=1 -overlay <overlay.json> -run '^TestReview' ./internal/scheduler`（重启用例与其余用例分两次确认），复现四个边界问题。 | 池停止后再次 Start 可导致提交 panic；队列满时阻塞中的普通提交只响应调用方取消；读取 Retrying 后的 RetryCount 存在竞态；周期工厂在停机期间返回时任务遗留 Pending。均待处理。 | 优先定义停止边界并固定满队列回归场景，再继续 A3-1。 |
 | 2026-12-08 | Scheduler Review 修复 | 修复满队列停机阻塞、停机后再次启动的 panic、重试计数竞态及周期任务被拒后遗留 Pending。新增 3 项回归测试，并让现有重试停机用例检查一致的状态和计数。`go test -race -count=1 ./...`、`go vet ./...`、`go test -race -run 'CannotRestart|UnblocksSubmit|InterruptsRetry|RejectedDuringStop|ScheduleEvery|SkipsCancelled' -count=100 ./internal/scheduler/...` 均通过。 | 停机信号要在等待写锁前发出，等待入队的提交才能释放读锁；状态和重试计数要在同一锁内更新。 | 回到 A3-1 恢复表。 |
+| 2026-12-10 | 模块切换 (A → B) | 按开发者决定暂停 A 模块（A2-2 已完成，A3-1 未开始），保存 A3-1 断点并将当前模块切换为 B — Mini Redis（B1-1 未开始）；B 模块尚未创建代码与测试 | 工作区干净，`internal/scheduler` 与未来 `internal/miniredis` 独立隔离互不依赖 | B1-1：先讨论优雅退出对阻塞 `Read` 与在途请求的处理，再建包实现与测试 |
 
 > 日期使用本地实际日期；日志只写真实发生的事。随着记录变多，可将旧记录归档到 `docs/learning-log/`，但本节必须保留最近记录和归档链接。
 
@@ -166,12 +169,13 @@
 | D-011 | 2026-12-08 | 以 `Task.TransitionTo(Running)` 的成败作为唯一执行许可；`ScheduleEvery` 只取消 Pending/Retrying 的旧轮，Running 时跳过 tick | 消除取消与 Worker 启动的双重授权；Running 无法安全中断，跳过保证不重叠；代价是忙时少执行、取消异步生效 |
 | D-012 | 2026-12-08 | `ScheduleEvery(interval, newTask)` 每 tick 由工厂新建 Task 并返回 cancel；重试退避使用轮次级 `roundCtx` | 避免复用终态 Task；轮次取消只影响该轮而不停止整个池；代价是 Task 增加未导出字段，调用方必须保证工厂不复用实例 |
 | D-013 | 2026-12-08 | WorkerPool 单次启动，重复 Start 无操作；Stop 先发出取消信号，再关闭并排空队列 | 阻塞提交可以退出，已入队的普通任务仍会被处理；需要新一轮运行时创建新的池。 |
+| D-014 | 2026-12-10 | 暂停 A 模块（断点保留在 A2-2 完成 / A3-1 未开始），提前切换到 B — Mini Redis | 开发者希望优先实践类 Redis 服务；A/B 通过 `internal/` 子包隔离互不依赖，待 B 告一段落或按需再恢复 A3-1。 |
 
 ## 7. 待解决问题 / 停车场
 
 - [x] 确定 module path（已设为 `github.com/liuhaotextman/gopher`）。
 - [x] 确定 Go 版本（本机为 `go1.26.7`）。
-- [ ] 是否按当前默认顺序开展，或先切到其他组件？
+- [x] 是否按当前默认顺序开展，或先切到其他组件？（2026-12-10 决定先切到 B. Mini Redis，A 保留断点在 A3-1）
 - [ ] 何时引入外部存储/依赖？遵循每阶段最小必要原则。
 
 ## 8. 会话结束检查清单（给 Codex）
