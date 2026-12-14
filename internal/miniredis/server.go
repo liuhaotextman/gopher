@@ -15,6 +15,9 @@ type Server struct {
 	unregisterCh chan net.Conn
 	connWg       sync.WaitGroup
 	closeOnce    sync.Once
+	doneChan     chan struct{}
+	doneOnce     sync.Once
+	acceptDone   chan struct{}
 }
 
 func NewServer() *Server {
@@ -23,6 +26,8 @@ func NewServer() *Server {
 		stopChan:     make(chan struct{}),
 		registerCh:   make(chan net.Conn),
 		unregisterCh: make(chan net.Conn),
+		doneChan:     make(chan struct{}),
+		acceptDone:   make(chan struct{}),
 	}
 }
 
@@ -45,11 +50,16 @@ func (s *Server) Start() {
 			}
 
 			s.connWg.Go(func() {
-				s.registerCh <- conn
-				s.handleConn(conn)
-				// 发送注销连接
 				select {
+				case s.registerCh <- conn:
+					s.handleConn(conn)
 				case <-s.stopChan:
+					_ = conn.Close()
+					return
+				}
+				//// 发送注销连接
+				select {
+				case <-s.doneChan:
 					return
 				case s.unregisterCh <- conn:
 				}
@@ -64,7 +74,10 @@ func (s *Server) Start() {
 				s.connections[conn] = struct{}{}
 			case conn := <-s.unregisterCh:
 				delete(s.connections, conn)
-			case <-s.stopChan:
+			case <-s.doneChan:
+				for connection := range s.connections {
+					_ = connection.Close()
+				}
 				return
 			}
 		}
@@ -106,10 +119,18 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}()
 	select {
 	case <-ctx.Done():
+		s.done()
 		return ctx.Err()
 	case <-done:
+		s.done()
 		return nil
 	}
+}
+
+func (s *Server) done() {
+	s.doneOnce.Do(func() {
+		close(s.doneChan)
+	})
 }
 
 func (s *Server) Addr() string {
