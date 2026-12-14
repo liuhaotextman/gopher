@@ -20,11 +20,11 @@
 |---|---|
 | 当前模块 | B — Mini Redis（A 暂停于 A3-1） |
 | 当前阶段 | B1 — TCP 服务与 RESP 协议 |
-| 当前任务 | B1-1 — TCP Server：连接生命周期、读写边界、优雅退出 |
-| 任务状态 | B1-1 未开始（A2-2 已完成并通过验收，A3-1 断点已保存） |
-| 最近验证 | 2026-12-08：`go test -race -count=1 ./...`、`go vet ./...` 和 Scheduler 100 轮竞态复跑通过（B 模块尚无代码）。 |
+| 当前任务 | B1-2 — RESP 协议子集解析/编码，处理半包、粘包和非法输入 |
+| 任务状态 | B1-2 未开始（B1-1 已完成并通过验收） |
+| 最近验证 | 2026-12-14：`go test -v -race -count=1 ./internal/miniredis/...`（5 项通过）、`go vet ./...`、`go test -race -count=1 ./...` 及 `./internal/miniredis/...` 50 轮竞态复跑（12.567s）均通过。 |
 | 当前阻塞 | 无 |
-| 下次进入时第一步 | 明确 B1-1 TCP Server 在优雅退出时对阻塞 `Read` 与在途请求的收尾策略，再建立 `internal/miniredis` 与基础连接测试。 |
+| 下次进入时第一步 | 列出 B1-2 最小 RESP2 子集类型与编码规则，明确半包、粘包与非法帧的解析状态与错误返回约定，再设计 `Parser` 接口与单测。 |
 
 > **注意**：上面是默认起点，并不意味着仓库已初始化。每次开始都要核对实际文件和 `git status --short`。
 
@@ -33,7 +33,7 @@
 | 模块 | 当前状态 | 验收重点 |
 |---|---|---|
 | A. Task Scheduler | 暂停 (A2-2 完成，断点在 A3-1) | 有界并发、任务生命周期、重试、恢复与压测 |
-| B. Mini Redis | 进行中 (B1-1 未开始) | TCP/RESP、KV/TTL、持久化及并发安全 |
+| B. Mini Redis | 进行中 (B1-1 完成) | TCP/RESP、KV/TTL、持久化及并发安全 |
 | C. Mini MQ | 未开始 | ACK、重复投递、日志、消费组与背压 |
 | D. API Gateway | 未开始 | 代理、路由、负载均衡、超时/限流/熔断 |
 | E. Mini Monitor | 未开始 | 指标、时序存储、窗口聚合、告警 |
@@ -54,7 +54,7 @@
 
 ### B. Mini Redis
 
-- [ ] **B1-1** TCP Server：连接生命周期、读写边界、优雅退出。
+- [x] **B1-1** TCP Server：连接生命周期、读写边界、优雅退出。
 - [ ] **B1-2** RESP 协议子集解析/编码，处理半包、粘包和非法输入。
 - [ ] **B2-1** 并发安全 KV：`PING`、`GET`、`SET`、`DEL` 等最小命令集。
 - [ ] **B2-2** TTL 与过期清理，测试时间与竞态边界。
@@ -103,31 +103,31 @@
 
 > **暂停模块断点（A. Task Scheduler）**：A2-2 与 Review 修复已完成并通过验收（见 2026-12-08 日志）；A3-1（持久化与重启恢复）未开始，恢复前需先定 Pending / Running / Retrying / 终态恢复表、待保存字段及存储格式，再做故障注入测试。
 >
-> **当前激活任务卡**：已按 D-014 切换到 **B1-1**。
+> **当前激活任务卡**：B1-1 已按验收标准完成（见 2026-12-14 日志）；任务卡切换到 **B1-2**。
 
-**任务 ID**：B1-1  
-**目标**：在 `internal/miniredis` 实现最小可运行的 TCP Server，明确连接生命周期、读写边界与优雅退出行为。
+**任务 ID**：B1-2  
+**目标**：实现 RESP2 协议子集解析器与编码器，能在 TCP 字节流边界下正确处理半包、粘包和非法输入。
 
 **本次范围**：
-- 在 `127.0.0.1` 启动 TCP 监听（支持随机端口 `:0` 便于测试），管理接入连接的生命周期。
-- 定义单个连接的最小交互边界（例如基于行或固定测试回显/帧读取，仅用于验证连接收发与边界，暂不做 RESP）。
-- 明确服务端启动、接受连接、连接读写超时/上下文取消、优雅退出及资源清理（`Listener` 关闭、活跃连接登记与等待）。
-- 测试：多客户端并发收发、客户端主动断开、服务端优雅退出不阻塞且无 Goroutine 泄漏。
+- 支持核心 RESP2 类型：`Simple Strings (+)`、`Errors (-)`、`Integers (:)`、`Bulk Strings ($)`（含 Null Bulk String `$-1`）与 `Arrays (*)`（含命令数组与 Null/空数组）。
+- 从 `io.Reader` / `*bufio.Reader` 流式读取解析，正确应对同一连接连续多条粘包消息与分片到达的半包消息。
+- 明确非法格式（如缺少 `\r\n`、非法长度前缀、未知类型前缀、超大 payload 防护）的错误语义。
+- 先独立于具体 KV 命令做纯协议编解码，再预留接入 `Server` 的连接处理边界。
 
-**明确不做**：RESP 协议解析/编码（留给 B1-2）、KV 数据结构与命令分发（留给 B2-1）、TTL 与持久化（留给 B2-2 / B3-1）。
+**明确不做**：RESP3 特性、Pipeline 性能优化、具体 Redis KV 命令执行与存储（留给 B2-1）。
 
 **先思考**：
-1. 服务端触发优雅退出时，如果有客户端连接正阻塞在 `conn.Read()` 上不发数据也不断开，怎样既不无限卡死等待，又尽量让正在处理中的请求完成收尾？
-2. `Listener.Accept()` 阻塞期间调用 `Listener.Close()` 会返回什么错误？如何区分“主动关闭引发的正常退出”和“临时/异常 Accept 错误”？
-3. 服务端停止时，活跃连接集合（map/waitgroup）的登记与删除如何避免和 `Close()`/`Wait()` 发生竞态或遗漏？
+1. 在 `Bulk String`（`$5\r\nhello\r\n`）里，数据体本身可能包含 `\r\n` 甚至二进制字节，为什么不能用 `ReadString('\n')` 来读 Bulk String？应该怎么按长度精确读取？
+2. 解析器遇到半包（只读到一半数据连接就 EOF）vs 协议格式错误（如 `$abc\r\n`），在错误返回和连接后续处理上应如何区分？
+3. 为什么一条连接上的多条连续命令会出现“粘包”，流式解析器每次读取应该停在哪里才不会把下一条命令的字节吞掉？
 
 **验收标准**：
-- [ ] 支持并发客户端连接与正常读写关闭。
-- [ ] 服务端优雅退出后不再接收新连接，阻塞中的空闲连接能被及时打断并退出。
-- [ ] 单元测试通过 `go test -v -race ./internal/miniredis/...` 且无 Goroutine 泄漏。
+- [ ] 覆盖正常 RESP2 5 类帧的解码与编码往返测试。
+- [ ] 通过分片写入（模拟半包）与合并写入（模拟粘包）测试，不丢失或错位消息。
+- [ ] 覆盖非法前缀、负长度/非数字长度、残缺帧等边界错误用例，`go test -v -race ./internal/miniredis/...` 通过。
 
-**验证命令**：`go test -v -race ./internal/miniredis/...`、`go vet ./...`（待创建包后运行）  
-**下一任务候选**：B1-2 — RESP 协议子集解析/编码，处理半包、粘包和非法输入。
+**验证命令**：`go test -v -race ./internal/miniredis/...`、`go vet ./...`  
+**下一任务候选**：B2-1 — 并发安全 KV：`PING`、`GET`、`SET`、`DEL` 等最小命令集。
 
 ## 5. 学习日志（只追加，不覆盖历史）
 
@@ -149,6 +149,7 @@
 | 2026-12-08 | Scheduler Review | `go test -race -count=1 ./...` 和 `go vet ./...` 通过。通过临时 overlay 运行 `go test -race -count=1 -overlay <overlay.json> -run '^TestReview' ./internal/scheduler`（重启用例与其余用例分两次确认），复现四个边界问题。 | 池停止后再次 Start 可导致提交 panic；队列满时阻塞中的普通提交只响应调用方取消；读取 Retrying 后的 RetryCount 存在竞态；周期工厂在停机期间返回时任务遗留 Pending。均待处理。 | 优先定义停止边界并固定满队列回归场景，再继续 A3-1。 |
 | 2026-12-08 | Scheduler Review 修复 | 修复满队列停机阻塞、停机后再次启动的 panic、重试计数竞态及周期任务被拒后遗留 Pending。新增 3 项回归测试，并让现有重试停机用例检查一致的状态和计数。`go test -race -count=1 ./...`、`go vet ./...`、`go test -race -run 'CannotRestart|UnblocksSubmit|InterruptsRetry|RejectedDuringStop|ScheduleEvery|SkipsCancelled' -count=100 ./internal/scheduler/...` 均通过。 | 停机信号要在等待写锁前发出，等待入队的提交才能释放读锁；状态和重试计数要在同一锁内更新。 | 回到 A3-1 恢复表。 |
 | 2026-12-10 | 模块切换 (A → B) | 按开发者决定暂停 A 模块（A2-2 已完成，A3-1 未开始），保存 A3-1 断点并将当前模块切换为 B — Mini Redis（B1-1 未开始）；B 模块尚未创建代码与测试 | 工作区干净，`internal/scheduler` 与未来 `internal/miniredis` 独立隔离互不依赖 | B1-1：先讨论优雅退出对阻塞 `Read` 与在途请求的处理，再建包实现与测试 |
+| 2026-12-14 | B1-1 | 实现 `internal/miniredis.Server`（无锁 CSP 单协程管理连接、`stopChan` 停收新连接、`doneChan` 强关清理、`acceptWg`+`connWg` 同步收尾）与 5 项测试；`go test -v -race -count=1 ./internal/miniredis/...`、`go vet ./...`、`go test -race -count=1 ./...` 及 `./internal/miniredis/...` 50 轮竞态复跑 (12.567s) 全部通过 | 理解 `listener.Close()` 打断 `Accept()`；理解 `close(ch)` 广播 vs 发送阻塞；理解 `stopChan`（拒新连仍允许注销）与 `doneChan`（超时强关/退出管理协程）两阶段语义；掌握先等 `acceptWg` 再 `connWg.Wait()` 防止 `Add`/`Wait` 并发冲突；已知限制：`<-ctx.Done()` 发强关信号后即返回，不阻塞等待 `<-done` | B1-2：先设计 RESP2 协议子集编解码与半包/粘包边界 |
 
 > 日期使用本地实际日期；日志只写真实发生的事。随着记录变多，可将旧记录归档到 `docs/learning-log/`，但本节必须保留最近记录和归档链接。
 
@@ -170,6 +171,8 @@
 | D-012 | 2026-12-08 | `ScheduleEvery(interval, newTask)` 每 tick 由工厂新建 Task 并返回 cancel；重试退避使用轮次级 `roundCtx` | 避免复用终态 Task；轮次取消只影响该轮而不停止整个池；代价是 Task 增加未导出字段，调用方必须保证工厂不复用实例 |
 | D-013 | 2026-12-08 | WorkerPool 单次启动，重复 Start 无操作；Stop 先发出取消信号，再关闭并排空队列 | 阻塞提交可以退出，已入队的普通任务仍会被处理；需要新一轮运行时创建新的池。 |
 | D-014 | 2026-12-10 | 暂停 A 模块（断点保留在 A2-2 完成 / A3-1 未开始），提前切换到 B — Mini Redis | 开发者希望优先实践类 Redis 服务；A/B 通过 `internal/` 子包隔离互不依赖，待 B 告一段落或按需再恢复 A3-1。 |
+| D-015 | 2026-12-14 | Mini Redis `Server` 采用 CSP 单协程 Actor（`registerCh`/`unregisterCh` + `stopChan`/`doneChan`）无锁管理活跃连接 | 避免在多处维护连接表读写锁；代价是需维护双通道退出顺序与 `select` 防阻塞兜底。 |
+| D-016 | 2026-12-14 | `Shutdown(ctx)` 超时后触发 `Done()` 即返回 `ctx.Err()`，不阻塞等待 `<-done` 与管理协程退出 | 严格遵守调用方 `ctx` 截止时间语义；代价是超时返回瞬间强关与协程回收为异步完成，需保证上层不依赖返回即零延迟清理。 |
 
 ## 7. 待解决问题 / 停车场
 

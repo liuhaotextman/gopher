@@ -14,10 +14,10 @@ type Server struct {
 	registerCh   chan net.Conn
 	unregisterCh chan net.Conn
 	connWg       sync.WaitGroup
+	acceptWg     sync.WaitGroup
 	closeOnce    sync.Once
 	doneChan     chan struct{}
 	doneOnce     sync.Once
-	acceptDone   chan struct{}
 }
 
 func NewServer() *Server {
@@ -27,7 +27,6 @@ func NewServer() *Server {
 		registerCh:   make(chan net.Conn),
 		unregisterCh: make(chan net.Conn),
 		doneChan:     make(chan struct{}),
-		acceptDone:   make(chan struct{}),
 	}
 }
 
@@ -42,7 +41,7 @@ func (s *Server) Listen(address string) error {
 }
 
 func (s *Server) Start() {
-	go func() {
+	s.acceptWg.Go(func() {
 		for {
 			conn, err := s.listener.Accept()
 			if err != nil {
@@ -65,7 +64,7 @@ func (s *Server) Start() {
 				}
 			})
 		}
-	}()
+	})
 
 	go func() {
 		for {
@@ -111,6 +110,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		}
 		close(s.stopChan)
 	})
+
+	// 确保 Accept 协程已完全退出，不再有新的 connWg.Go 调用后再等待活跃连接收尾。
+	s.acceptWg.Wait()
 
 	done := make(chan struct{})
 	go func() {
