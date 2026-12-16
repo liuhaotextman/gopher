@@ -19,12 +19,12 @@
 | 字段 | 当前值 |
 |---|---|
 | 当前模块 | B — Mini Redis（A 暂停于 A3-1） |
-| 当前阶段 | B1 — TCP 服务与 RESP 协议 |
-| 当前任务 | B1-2 — RESP 协议子集解析/编码，处理半包、粘包和非法输入 |
-| 任务状态 | B1-2 进行中（`Parse` 命令解析通过现有单测；`Resp` 通用 `Decode`/`Encode` 待实现） |
-| 最近验证 | 2026-12-16：`go test -v -race -count=1 ./internal/miniredis/...`（全部通过，1.234s）、`go vet ./...`（通过）。 |
+| 当前阶段 | B2 — KV 状态机与命令执行 |
+| 当前任务 | B2-1 — 并发安全 KV：`PING`、`GET`、`SET`、`DEL` 等最小命令集（并接入 `Server`） |
+| 任务状态 | B2-1 未开始（B1-2 已完成并通过验收） |
+| 最近验证 | 2026-12-16：`go test -v -race -count=1 ./internal/miniredis/...`（全部通过，1.244s）、`go vet ./...`（通过）、`go test -race -count=1 ./...`（全部通过）。 |
 | 当前阻塞 | 无 |
-| 下次进入时第一步 | 补齐 `Parse` 的 `strlen` / `readLine` 上限与纯空格/非指令前缀校验，然后定义 `Resp` 结构体字段并实现 5 类 RESP2 帧的 `Decode` / `Encode` 与往返测试。 |
+| 下次进入时第一步 | 比较“单协程串行引擎 vs 分片锁/`RWMutex`”在 B2-1 的并发语义与取舍，确定 KV 存储接口与 `Server` 连接命令分发边界。 |
 
 > **注意**：上面是默认起点，并不意味着仓库已初始化。每次开始都要核对实际文件和 `git status --short`。
 
@@ -55,7 +55,7 @@
 ### B. Mini Redis
 
 - [x] **B1-1** TCP Server：连接生命周期、读写边界、优雅退出。
-- [ ] **B1-2** RESP 协议子集解析/编码，处理半包、粘包和非法输入。
+- [x] **B1-2** RESP 协议子集解析/编码，处理半包、粘包和非法输入。
 - [ ] **B2-1** 并发安全 KV：`PING`、`GET`、`SET`、`DEL` 等最小命令集。
 - [ ] **B2-2** TTL 与过期清理，测试时间与竞态边界。
 - [ ] **B3-1** 快照或 AOF 子集，模拟崩溃后的恢复行为。
@@ -103,31 +103,29 @@
 
 > **暂停模块断点（A. Task Scheduler）**：A2-2 与 Review 修复已完成并通过验收（见 2026-12-08 日志）；A3-1（持久化与重启恢复）未开始，恢复前需先定 Pending / Running / Retrying / 终态恢复表、待保存字段及存储格式，再做故障注入测试。
 >
-> **当前激活任务卡**：B1-1 已按验收标准完成（见 2026-12-14 日志）；任务卡切换到 **B1-2**。
+> **当前激活任务卡**：B1-2 已按验收标准完成（见 2026-12-16 日志）；任务卡切换到 **B2-1**。
 
-**任务 ID**：B1-2  
-**目标**：实现 RESP2 协议子集解析器与编码器，能在 TCP 字节流边界下正确处理半包、粘包和非法输入。
+**任务 ID**：B2-1  
+**目标**：实现并发安全的内存 KV 存储与最小 Redis 命令集（`PING`、`GET`、`SET`、`DEL` 等），并接入 `Server` 完成端到端请求/响应闭环。
 
 **本次范围**：
-- 支持核心 RESP2 类型：`Simple Strings (+)`、`Errors (-)`、`Integers (:)`、`Bulk Strings ($)`（含 Null Bulk String `$-1`）与 `Arrays (*)`（含命令数组与 Null/空数组）。
-- 从 `io.Reader` / `*bufio.Reader` 流式读取解析，正确应对同一连接连续多条粘包消息与分片到达的半包消息。
-- 明确非法格式（如缺少 `\r\n`、非法长度前缀、未知类型前缀、超大 payload 防护）的错误语义。
-- 先独立于具体 KV 命令做纯协议编解码，再预留接入 `Server` 的连接处理边界。
+- 实现命令分发与执行：`PING`（无参/带参）、`GET`、`SET`、`DEL`（多 key 计数）及参数数量错误 / 未知命令的 `-ERR` 响应。
+- 保证多客户端并发读写下的内存 KV 数据安全（无 data race）。
+- 将 `Server` 的连接处理从 echo 切换为 `*bufio.Reader` + `Parse` + 命令执行 + `Resp.Encode` 写回循环，处理正常 `io.EOF` 与异常协议断连。
 
-**明确不做**：RESP3 特性、Pipeline 性能优化、具体 Redis KV 命令执行与存储（留给 B2-1）。
+**明确不做**：TTL 与过期清理（留给 B2-2）、持久化快照/AOF（留给 B3-1）、复杂数据类型（List/Hash/Set）与 Pipeline 压测。
 
 **先思考**：
-1. 在 `Bulk String`（`$5\r\nhello\r\n`）里，数据体本身可能包含 `\r\n` 甚至二进制字节，为什么不能用 `ReadString('\n')` 来读 Bulk String？应该怎么按长度精确读取？
-2. 解析器遇到半包（只读到一半数据连接就 EOF）vs 协议格式错误（如 `$abc\r\n`），在错误返回和连接后续处理上应如何区分？
-3. 为什么一条连接上的多条连续命令会出现“粘包”，流式解析器每次读取应该停在哪里才不会把下一条命令的字节吞掉？
+1. 多连接并发读写 KV 时，用“单协程命令执行器（Actor）”、“全局 `sync.RWMutex`”还是“分片锁（Sharded Map）”？各自在简单性、多键命令原子性（如 `DEL k1 k2`）和未来接入 TTL（B2-2）上有什么优劣？
+2. `Server` 连接循环里调用 `Parse(reader)` 遇到 `io.EOF`、`io.ErrUnexpectedEOF` 和普通协议语法错误（如缺少 `\r\n`）时，分别应该直接静默关连接，还是先回 `-ERR ...` 再决定是否断开？
 
 **验收标准**：
-- [ ] 覆盖正常 RESP2 5 类帧的解码与编码往返测试。
-- [ ] 通过分片写入（模拟半包）与合并写入（模拟粘包）测试，不丢失或错位消息。
-- [ ] 覆盖非法前缀、负长度/非数字长度、残缺帧等边界错误用例，`go test -v -race ./internal/miniredis/...` 通过。
+- [ ] KV 存储单测覆盖 `PING`、`GET`、`SET`、`DEL` 正常路径与参数错误/未命中边界。
+- [ ] `Server` + RESP 端到端集成测试覆盖多客户端并发读写、粘包请求及异常协议响应，`go test -v -race ./internal/miniredis/...` 通过。
+- [ ] 全量 `go test -race -count=1 ./...` 与 `go vet ./...` 通过，无 goroutine 泄漏或竞态告警。
 
-**验证命令**：`go test -v -race ./internal/miniredis/...`、`go vet ./...`  
-**下一任务候选**：B2-1 — 并发安全 KV：`PING`、`GET`、`SET`、`DEL` 等最小命令集。
+**验证命令**：`go test -v -race -count=1 ./internal/miniredis/...`、`go vet ./...`、`go test -race -count=1 ./...`  
+**下一任务候选**：B2-2 — TTL 与过期清理，测试时间与竞态边界。
 
 ## 5. 学习日志（只追加，不覆盖历史）
 
@@ -151,6 +149,8 @@
 | 2026-12-10 | 模块切换 (A → B) | 按开发者决定暂停 A 模块（A2-2 已完成，A3-1 未开始），保存 A3-1 断点并将当前模块切换为 B — Mini Redis（B1-1 未开始）；B 模块尚未创建代码与测试 | 工作区干净，`internal/scheduler` 与未来 `internal/miniredis` 独立隔离互不依赖 | B1-1：先讨论优雅退出对阻塞 `Read` 与在途请求的处理，再建包实现与测试 |
 | 2026-12-14 | B1-1 | 实现 `internal/miniredis.Server`（无锁 CSP 单协程管理连接、`stopChan` 停收新连接、`doneChan` 强关清理、`acceptWg`+`connWg` 同步收尾）与 5 项测试；`go test -v -race -count=1 ./internal/miniredis/...`、`go vet ./...`、`go test -race -count=1 ./...` 及 `./internal/miniredis/...` 50 轮竞态复跑 (12.567s) 全部通过 | 理解 `listener.Close()` 打断 `Accept()`；理解 `close(ch)` 广播 vs 发送阻塞；理解 `stopChan`（拒新连仍允许注销）与 `doneChan`（超时强关/退出管理协程）两阶段语义；掌握先等 `acceptWg` 再 `connWg.Wait()` 防止 `Add`/`Wait` 并发冲突；已知限制：`<-ctx.Done()` 发强关信号后即返回，不阻塞等待 `<-done` | B1-2：先设计 RESP2 协议子集编解码与半包/粘包边界 |
 | 2026-12-16 | B1-2 | 实现 `Parse` 初版（`*` 数组/`$` Bulk String/inline）并修复 Bulk 末尾 `\r\n`、`<-1` 负长度、`strings.Fields`、前导 `\r/\n`、裸 `\n` 与行内 `io.ErrUnexpectedEOF`；`go test -v -race -count=1 ./internal/miniredis/...` (1.234s) 与 `go vet ./...` 通过 | 明确非合法帧与裸 `\n` 严格报错策略；确认应由通用 `Decode` 支撑 `Parse`；遗留：`strlen` 与 `readLine` 缺上限、纯空格 inline 未拒、5 类 RESP2 帧 `Decode`/`Encode` 待实现 | 补齐长度上限后，设计 `Resp` 结构并实现 `Decode`/`Encode` 与往返测试 |
+| 2026-12-16 | B1-2 | 实现 `Resp.Encode`/`Decode`（5 类 RESP2 帧、`Value` 推断、嵌套数组）及 `TestRespEncodeDecode`/`TestRespDecodeStreamingAndErrors`/`TestRespEncodeErrors`；`go test -v -race -count=1 ./internal/miniredis/...` (1.241s) 与 `go vet ./...` 全通过 | Review 发现：`TestRespEncodeDecode` 缺 `check` 解码断言；`maxParseNumber=1GiB` 过大且缺少数组嵌套深度限制；`Encode` 对未知 `Value` 类型与 `Type==0` 易静默降级或错判；`Parse` 尚未复用 `Decode` 且仍会把 `+`/`-`/`:`/`$` 当 inline；`Decode` 数组内元素遇到 `io.EOF` 未转 `ErrUnexpectedEOF` | 按 Review 清单逐项收紧边界并补全 `check` 断言后，完成 B1-2 验收 |
+| 2026-12-16 | B1-2 | 完成 B1-2 边界收紧与验收：分层上限（64KB/64MB/1M/深32）、严格整数解析、`Decode` 数组内部 `ErrUnexpectedEOF`、`Encode` 严格类型校验与循环深度防护、`Parse` 复用 `Decode` 并拒绝非命令 RESP 前缀、补全 10 组 `TestRespEncodeDecode` 解码断言与边界单测；`go test -v -race -count=1 ./internal/miniredis/...` (1.244s)、`go vet ./...`、`go test -race -count=1 ./...` 全部通过 | 理解通用 `Resp.Decode` 支撑命令层 `Parse` 的分层复用关系；掌握 `depth == 0` 正常 `io.EOF` 与内部元素 `io.ErrUnexpectedEOF` 的语义边界；理解预分配切片上限与递归深度防护的重要性 | 进入 B2-1：设计并发安全内存 KV 与最小命令集并接入 `Server` |
 
 > 日期使用本地实际日期；日志只写真实发生的事。随着记录变多，可将旧记录归档到 `docs/learning-log/`，但本节必须保留最近记录和归档链接。
 
@@ -174,6 +174,7 @@
 | D-014 | 2026-12-10 | 暂停 A 模块（断点保留在 A2-2 完成 / A3-1 未开始），提前切换到 B — Mini Redis | 开发者希望优先实践类 Redis 服务；A/B 通过 `internal/` 子包隔离互不依赖，待 B 告一段落或按需再恢复 A3-1。 |
 | D-015 | 2026-12-14 | Mini Redis `Server` 采用 CSP 单协程 Actor（`registerCh`/`unregisterCh` + `stopChan`/`doneChan`）无锁管理活跃连接 | 避免在多处维护连接表读写锁；代价是需维护双通道退出顺序与 `select` 防阻塞兜底。 |
 | D-016 | 2026-12-14 | `Shutdown(ctx)` 超时后触发 `Done()` 即返回 `ctx.Err()`，不阻塞等待 `<-done` 与管理协程退出 | 严格遵守调用方 `ctx` 截止时间语义；代价是超时返回瞬间强关与协程回收为异步完成，需保证上层不依赖返回即零延迟清理。 |
+| D-017 | 2026-12-16 | RESP2 解析采用严格模式（拒绝裸 `\n`、前导 `+` 长度与空白 inline），按行/Bulk/Array/递归深度分层设限，并由 `Resp.Decode` 统一支撑 `Parse` | 避免不同帧类型复用逻辑或漏检 CRLF 造成流错位与 OOM/栈溢出；代价是不兼容非标准客户端发送的裸 `\n` 或 `+` 前缀长度，且严格限制单次请求深度为 32。 |
 
 ## 7. 待解决问题 / 停车场
 
