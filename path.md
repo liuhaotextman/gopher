@@ -21,10 +21,10 @@
 | 当前模块 | B — Mini Redis（A 暂停于 A3-1） |
 | 当前阶段 | B1 — TCP 服务与 RESP 协议 |
 | 当前任务 | B1-2 — RESP 协议子集解析/编码，处理半包、粘包和非法输入 |
-| 任务状态 | B1-2 未开始（B1-1 已完成并通过验收） |
-| 最近验证 | 2026-12-14：`go test -v -race -count=1 ./internal/miniredis/...`（5 项通过）、`go vet ./...`、`go test -race -count=1 ./...` 及 `./internal/miniredis/...` 50 轮竞态复跑（12.567s）均通过。 |
+| 任务状态 | B1-2 进行中（`Parse` 命令解析通过现有单测；`Resp` 通用 `Decode`/`Encode` 待实现） |
+| 最近验证 | 2026-12-16：`go test -v -race -count=1 ./internal/miniredis/...`（全部通过，1.234s）、`go vet ./...`（通过）。 |
 | 当前阻塞 | 无 |
-| 下次进入时第一步 | 列出 B1-2 最小 RESP2 子集类型与编码规则，明确半包、粘包与非法帧的解析状态与错误返回约定，再设计 `Parser` 接口与单测。 |
+| 下次进入时第一步 | 补齐 `Parse` 的 `strlen` / `readLine` 上限与纯空格/非指令前缀校验，然后定义 `Resp` 结构体字段并实现 5 类 RESP2 帧的 `Decode` / `Encode` 与往返测试。 |
 
 > **注意**：上面是默认起点，并不意味着仓库已初始化。每次开始都要核对实际文件和 `git status --short`。
 
@@ -150,6 +150,7 @@
 | 2026-12-08 | Scheduler Review 修复 | 修复满队列停机阻塞、停机后再次启动的 panic、重试计数竞态及周期任务被拒后遗留 Pending。新增 3 项回归测试，并让现有重试停机用例检查一致的状态和计数。`go test -race -count=1 ./...`、`go vet ./...`、`go test -race -run 'CannotRestart|UnblocksSubmit|InterruptsRetry|RejectedDuringStop|ScheduleEvery|SkipsCancelled' -count=100 ./internal/scheduler/...` 均通过。 | 停机信号要在等待写锁前发出，等待入队的提交才能释放读锁；状态和重试计数要在同一锁内更新。 | 回到 A3-1 恢复表。 |
 | 2026-12-10 | 模块切换 (A → B) | 按开发者决定暂停 A 模块（A2-2 已完成，A3-1 未开始），保存 A3-1 断点并将当前模块切换为 B — Mini Redis（B1-1 未开始）；B 模块尚未创建代码与测试 | 工作区干净，`internal/scheduler` 与未来 `internal/miniredis` 独立隔离互不依赖 | B1-1：先讨论优雅退出对阻塞 `Read` 与在途请求的处理，再建包实现与测试 |
 | 2026-12-14 | B1-1 | 实现 `internal/miniredis.Server`（无锁 CSP 单协程管理连接、`stopChan` 停收新连接、`doneChan` 强关清理、`acceptWg`+`connWg` 同步收尾）与 5 项测试；`go test -v -race -count=1 ./internal/miniredis/...`、`go vet ./...`、`go test -race -count=1 ./...` 及 `./internal/miniredis/...` 50 轮竞态复跑 (12.567s) 全部通过 | 理解 `listener.Close()` 打断 `Accept()`；理解 `close(ch)` 广播 vs 发送阻塞；理解 `stopChan`（拒新连仍允许注销）与 `doneChan`（超时强关/退出管理协程）两阶段语义；掌握先等 `acceptWg` 再 `connWg.Wait()` 防止 `Add`/`Wait` 并发冲突；已知限制：`<-ctx.Done()` 发强关信号后即返回，不阻塞等待 `<-done` | B1-2：先设计 RESP2 协议子集编解码与半包/粘包边界 |
+| 2026-12-16 | B1-2 | 实现 `Parse` 初版（`*` 数组/`$` Bulk String/inline）并修复 Bulk 末尾 `\r\n`、`<-1` 负长度、`strings.Fields`、前导 `\r/\n`、裸 `\n` 与行内 `io.ErrUnexpectedEOF`；`go test -v -race -count=1 ./internal/miniredis/...` (1.234s) 与 `go vet ./...` 通过 | 明确非合法帧与裸 `\n` 严格报错策略；确认应由通用 `Decode` 支撑 `Parse`；遗留：`strlen` 与 `readLine` 缺上限、纯空格 inline 未拒、5 类 RESP2 帧 `Decode`/`Encode` 待实现 | 补齐长度上限后，设计 `Resp` 结构并实现 `Decode`/`Encode` 与往返测试 |
 
 > 日期使用本地实际日期；日志只写真实发生的事。随着记录变多，可将旧记录归档到 `docs/learning-log/`，但本节必须保留最近记录和归档链接。
 
