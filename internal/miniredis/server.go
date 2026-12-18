@@ -3,7 +3,11 @@ package miniredis
 import (
 	"bufio"
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"net"
+	"strings"
 	"sync"
 )
 
@@ -18,6 +22,8 @@ type Server struct {
 	closeOnce    sync.Once
 	doneChan     chan struct{}
 	doneOnce     sync.Once
+	store        *Store
+	connHandler  func(net.Conn)
 }
 
 func NewServer() *Server {
@@ -27,7 +33,17 @@ func NewServer() *Server {
 		registerCh:   make(chan net.Conn),
 		unregisterCh: make(chan net.Conn),
 		doneChan:     make(chan struct{}),
+		store:        NewStore(),
 	}
+}
+
+func NewServerWithHandler(connHandler func(conn net.Conn)) *Server {
+	server := NewServer()
+	if connHandler != nil {
+		server.connHandler = connHandler
+	}
+
+	return server
 }
 
 func (s *Server) Listen(address string) error {
@@ -51,7 +67,11 @@ func (s *Server) Start() {
 			s.connWg.Go(func() {
 				select {
 				case s.registerCh <- conn:
-					s.handleConn(conn)
+					if s.connHandler != nil {
+						s.connHandler(conn)
+					} else {
+						s.handleConn(conn)
+					}
 				case <-s.stopChan:
 					_ = conn.Close()
 					return
@@ -90,17 +110,90 @@ func (s *Server) handleConn(conn net.Conn) {
 
 	reader := bufio.NewReader(conn)
 	for {
-		msg, err := reader.ReadString('\n')
+		args, err := Parse(reader)
 		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return
+			}
+			_ = respErr("ERR " + err.Error()).Encode(conn)
 			return
 		}
 
-		b := []byte(msg)
-		_, err = conn.Write(b)
+		if len(args) == 0 {
+			continue
+		}
+
+		resp := s.handleCommand(args)
+		err = resp.Encode(conn)
 		if err != nil {
 			return
 		}
 	}
+}
+
+func (s *Server) handleCommand(args [][]byte) *Resp {
+	if len(args) == 0 {
+		return respErr("ERR empty command")
+	}
+
+	cmd := strings.ToUpper(string(args[0]))
+	switch cmd {
+	case "PING":
+		if len(args) > 2 {
+			return respErr("ERR wrong number of arguments for 'ping' command")
+		}
+		pong, err := s.store.Ping()
+		if err != nil {
+			return respErr("ERR " + err.Error())
+		}
+		if len(args) == 2 {
+			return &Resp{Type: RespBulkString, Data: args[1]}
+		}
+		return &Resp{Type: RespSimpleString, Data: pong}
+
+	case "GET":
+		if len(args) != 2 {
+			return respErr("ERR wrong number of arguments for 'get' command")
+		}
+		val, err := s.store.Get(string(args[1]))
+		if errors.Is(err, ErrKeyNotFound) {
+			return &Resp{Type: RespBulkString, Data: nil}
+		}
+		if err != nil {
+			return respErr("ERR " + err.Error())
+		}
+		return &Resp{Type: RespBulkString, Data: val}
+
+	case "SET":
+		if len(args) != 3 {
+			return respErr("ERR wrong number of arguments for 'set' command")
+		}
+		if err := s.store.Set(string(args[1]), args[2]); err != nil {
+			return respErr("ERR " + err.Error())
+		}
+		return &Resp{Type: RespSimpleString, Data: []byte("OK")}
+
+	case "DEL":
+		if len(args) < 2 {
+			return respErr("ERR wrong number of arguments for 'del' command")
+		}
+		keys := make([]string, len(args)-1)
+		for i, k := range args[1:] {
+			keys[i] = string(k)
+		}
+		deleted, err := s.store.Del(keys...)
+		if err != nil {
+			return respErr("ERR " + err.Error())
+		}
+		return &Resp{Type: RespInteger, Integer: int64(deleted)}
+
+	default:
+		return respErr(fmt.Sprintf("ERR unknown command %q", string(args[0])))
+	}
+}
+
+func respErr(msg string) *Resp {
+	return &Resp{Type: RespError, Err: errors.New(msg)}
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {
@@ -132,6 +225,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 func (s *Server) done() {
 	s.doneOnce.Do(func() {
 		close(s.doneChan)
+		_ = s.store.Close()
 	})
 }
 
