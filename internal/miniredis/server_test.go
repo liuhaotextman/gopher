@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"runtime"
 	"sync"
@@ -23,8 +24,24 @@ func startTestServer(t *testing.T) *Server {
 	return srv
 }
 
+func startEchoTestServer(t *testing.T) *Server {
+	t.Helper()
+
+	srv := NewServerWithHandler(func(conn net.Conn) {
+		defer func() {
+			_ = conn.Close()
+		}()
+		_, _ = io.Copy(conn, conn)
+	})
+	if err := srv.Listen("127.0.0.1:0"); err != nil {
+		t.Fatalf("Listen failed: %v", err)
+	}
+	srv.Start()
+	return srv
+}
+
 func TestServerConcurrentEcho(t *testing.T) {
-	srv := startTestServer(t)
+	srv := startEchoTestServer(t)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -76,7 +93,7 @@ func TestServerConcurrentEcho(t *testing.T) {
 }
 
 func TestServerShutdownWaitsForCleanDisconnectBeforeTimeout(t *testing.T) {
-	srv := startTestServer(t)
+	srv := startEchoTestServer(t)
 
 	conn, err := net.DialTimeout("tcp", srv.Addr(), time.Second)
 	if err != nil {

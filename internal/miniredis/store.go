@@ -1,6 +1,7 @@
 package miniredis
 
 import (
+	"bytes"
 	"errors"
 	"sync"
 )
@@ -56,9 +57,12 @@ func (s *Store) loop() {
 			res := reply{}
 			switch req.op {
 			case opGet:
-				res.val, res.ok = s.data[req.key]
-				if res.ok == false {
+				val, ok := s.data[req.key]
+				res.ok = ok
+				if ok == false {
 					res.err = ErrKeyNotFound
+				} else {
+					res.val = bytes.Clone(val)
 				}
 			case opSet:
 				cp := make([]byte, len(req.val))
@@ -117,7 +121,7 @@ func (s *Store) Set(key string, value []byte) error {
 	select {
 	case s.reqCh <- r:
 	case <-s.closeCh:
-		return nil
+		return StoreIsClosed
 	}
 
 	select {
