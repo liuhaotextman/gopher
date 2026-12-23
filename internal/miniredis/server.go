@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -165,12 +166,31 @@ func (s *Server) handleCommand(args [][]byte) *Resp {
 		return &Resp{Type: RespBulkString, Data: val}
 
 	case "SET":
-		if len(args) != 3 {
+		argsLen := len(args)
+		if argsLen != 3 && argsLen != 5 {
 			return respErr("ERR wrong number of arguments for 'set' command")
 		}
-		if err := s.store.Set(string(args[1]), args[2]); err != nil {
-			return respErr("ERR " + err.Error())
+		if argsLen == 3 {
+			if err := s.store.Set(string(args[1]), args[2]); err != nil {
+				return respErr("ERR " + err.Error())
+			}
 		}
+		if argsLen == 5 {
+			if !strings.EqualFold(string(args[3]), "EX") {
+				return respErr("ERR wrong command")
+			}
+			expire, err := strconv.Atoi(string(args[4]))
+			if err != nil {
+				return respErr("ERR " + err.Error())
+			}
+			if expire <= 0 {
+				return respErr("ERR wrong expire")
+			}
+			if err := s.store.SetEx(string(args[1]), args[2], uint64(expire)); err != nil {
+				return respErr("ERR " + err.Error())
+			}
+		}
+
 		return &Resp{Type: RespSimpleString, Data: []byte("OK")}
 
 	case "DEL":
@@ -186,6 +206,33 @@ func (s *Server) handleCommand(args [][]byte) *Resp {
 			return respErr("ERR " + err.Error())
 		}
 		return &Resp{Type: RespInteger, Integer: int64(deleted)}
+
+	case "EXPIRE":
+		if len(args) != 3 {
+			return respErr("ERR wrong number of arguments for 'expire' command")
+		}
+		expire, err := strconv.Atoi(string(args[2]))
+		if err != nil {
+			return respErr("ERR " + err.Error())
+		}
+		if expire <= 0 {
+			return respErr("ERR wrong expire")
+		}
+		result, err := s.store.Expire(string(args[1]), uint64(expire))
+		if err != nil {
+			return respErr("ERR " + err.Error())
+		}
+		return &Resp{Type: RespInteger, Integer: result}
+
+	case "TTL":
+		if len(args) != 2 {
+			return respErr("ERR wrong number of arguments for 'ttl' command")
+		}
+		ttl, err := s.store.GetTTL(string(args[1]))
+		if err != nil {
+			return respErr("ERR " + err.Error())
+		}
+		return &Resp{Type: RespInteger, Integer: ttl}
 
 	default:
 		return respErr(fmt.Sprintf("ERR unknown command %q", string(args[0])))
