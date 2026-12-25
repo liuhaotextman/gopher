@@ -21,6 +21,8 @@ var OperationNotFound = errors.New("operation not found")
 
 const MaxKeyTTL = 10 * 365 * 86400
 
+const defaultSweepInterval = time.Second
+
 type req struct {
 	op      int
 	key     string
@@ -46,6 +48,9 @@ type Store struct {
 	closeCh     chan struct{}
 	closeOnce   sync.Once
 	timeNow     func() time.Time
+	wg          sync.WaitGroup
+	sweepTicks  <-chan time.Time
+	stopSweep   func()
 }
 
 func NewStore() *Store {
@@ -53,16 +58,28 @@ func NewStore() *Store {
 }
 
 func NewStoreWithClock(timeNow func() time.Time) *Store {
+	ticker := time.NewTicker(defaultSweepInterval)
+
+	return newStoreWithTicks(timeNow, ticker.C, ticker.Stop)
+}
+
+// newStoreWithTicks 允许注入定期清理的 tick 来源，测试可用通道确定性触发清理。
+func newStoreWithTicks(timeNow func() time.Time, sweepTicks <-chan time.Time, stopSweep func()) *Store {
+	if stopSweep == nil {
+		stopSweep = func() {}
+	}
 	store := &Store{
 		data:        make(map[string][]byte),
 		dataExpires: make(map[string]time.Time),
 		reqCh:       make(chan req),
 		closeCh:     make(chan struct{}),
 		timeNow:     timeNow,
+		sweepTicks:  sweepTicks,
+		stopSweep:   stopSweep,
 	}
-	go func() {
+	store.wg.Go(func() {
 		store.loop()
-	}()
+	})
 
 	return store
 }
@@ -76,6 +93,8 @@ func (s *Store) getTimeNow() time.Time {
 }
 
 func (s *Store) loop() {
+	defer s.stopSweep()
+
 	getHandler := func(key string, now time.Time) reply {
 		var result reply
 		val, ok := s.data[key]
@@ -86,7 +105,7 @@ func (s *Store) loop() {
 		}
 
 		expire, expireOk := s.dataExpires[key]
-		if expireOk && now.After(expire) {
+		if expireOk && expired(expire, now) {
 			delete(s.data, key)
 			delete(s.dataExpires, key)
 			result.ok = false
@@ -126,7 +145,7 @@ func (s *Store) loop() {
 			if expireOk {
 				delete(s.dataExpires, key)
 			}
-			if !expireOk || !now.After(expire) {
+			if !expireOk || !expired(expire, now) {
 				successNum++
 			}
 		}
@@ -179,9 +198,25 @@ func (s *Store) loop() {
 				res.err = OperationNotFound
 			}
 			req.replyCh <- res
+		case <-s.sweepTicks:
+			s.sweepExpired(s.getTimeNow())
 		case <-s.closeCh:
 			return
 		}
+	}
+}
+
+func expired(deadline, now time.Time) bool {
+	return now.After(deadline)
+}
+
+func (s *Store) sweepExpired(now time.Time) {
+	for key, expire := range s.dataExpires {
+		if !expired(expire, now) {
+			continue
+		}
+		delete(s.data, key)
+		delete(s.dataExpires, key)
 	}
 }
 
@@ -280,6 +315,7 @@ func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.closeCh)
 	})
+	s.wg.Wait()
 
 	return nil
 }

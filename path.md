@@ -19,12 +19,12 @@
 | 字段 | 当前值 |
 |---|---|
 | 当前模块 | B — Mini Redis（A 暂停于 A3-1） |
-| 当前阶段 | B2 — KV 状态机与命令执行 |
-| 当前任务 | B2-2 — TTL 与过期清理，测试时间与竞态边界 |
-| 任务状态 | B2-2 设计已定，待实现（B2-1 已完成并通过验收） |
-| 最近验证 | 2026-12-21：`go test -v -race -count=1 ./internal/miniredis/...`（全部通过，1.291s）、`go vet ./...`（通过）、`go test -race -count=1 ./...`（全部通过：`miniredis` 1.283s，`scheduler` 5.328s）。 |
+| 当前阶段 | B3 — 持久化与故障恢复 |
+| 当前任务 | B3-1 — 快照或 AOF 子集，模拟崩溃后的恢复行为 |
+| 任务状态 | B3-1 未开始（B2-2 已完成并通过验收） |
+| 最近验证 | 2026-12-25：`go test -v -race -count=1 ./internal/miniredis/...`（全部通过，1.292s）、`go vet ./...`（通过）、`go test -race -count=1 ./...`（全部通过：`miniredis` 1.290s，`scheduler` 5.325s）。 |
 | 当前阻塞 | 无 |
-| 下次进入时第一步 | 按 D-019 实现 `Store` 的 `expires` 表、可控 `now` 时钟、惰性删除与后台定期清理接口（`EXPIRE`/`TTL`/`SET ... EX`），并接入 `Server.handleCommand` 与时间边界单测。 |
+| 下次进入时第一步 | 比较“快照（RDB 子集） vs AOF（追加命令日志）”在实现复杂度、恢复丢失窗口、TTL 持久化语义（相对秒数 vs 绝对截止时间戳）上的权衡，确定 B3-1 的落盘方案与崩溃注入测试策略。 |
 
 > **注意**：上面是默认起点，并不意味着仓库已初始化。每次开始都要核对实际文件和 `git status --short`。
 
@@ -33,7 +33,7 @@
 | 模块 | 当前状态 | 验收重点 |
 |---|---|---|
 | A. Task Scheduler | 暂停 (A2-2 完成，断点在 A3-1) | 有界并发、任务生命周期、重试、恢复与压测 |
-| B. Mini Redis | 进行中 (B2-1 完成) | TCP/RESP、KV/TTL、持久化及并发安全 |
+| B. Mini Redis | 进行中 (B2-2 完成) | TCP/RESP、KV/TTL、持久化及并发安全 |
 | C. Mini MQ | 未开始 | ACK、重复投递、日志、消费组与背压 |
 | D. API Gateway | 未开始 | 代理、路由、负载均衡、超时/限流/熔断 |
 | E. Mini Monitor | 未开始 | 指标、时序存储、窗口聚合、告警 |
@@ -57,7 +57,7 @@
 - [x] **B1-1** TCP Server：连接生命周期、读写边界、优雅退出。
 - [x] **B1-2** RESP 协议子集解析/编码，处理半包、粘包和非法输入。
 - [x] **B2-1** 并发安全 KV：`PING`、`GET`、`SET`、`DEL` 等最小命令集。
-- [ ] **B2-2** TTL 与过期清理，测试时间与竞态边界。
+- [x] **B2-2** TTL 与过期清理，测试时间与竞态边界。
 - [ ] **B3-1** 快照或 AOF 子集，模拟崩溃后的恢复行为。
 - [ ] **B4-1** Benchmark、内存/锁竞争分析与复盘。
 - [ ] **B-DONE** 通过模块验收，记录与真正 Redis 的差距。
@@ -103,29 +103,29 @@
 
 > **暂停模块断点（A. Task Scheduler）**：A2-2 与 Review 修复已完成并通过验收（见 2026-12-08 日志）；A3-1（持久化与重启恢复）未开始，恢复前需先定 Pending / Running / Retrying / 终态恢复表、待保存字段及存储格式，再做故障注入测试。
 >
-> **当前激活任务卡**：B2-1 已按验收标准完成（见 2026-12-21 日志）；任务卡切换到 **B2-2**。
+> **当前激活任务卡**：B2-2 已按验收标准完成（见 2026-12-25 日志）；任务卡切换到 **B3-1**。
 
-**任务 ID**：B2-2  
-**目标**：在现有单协程 `Store` 中增加 TTL 过期语义与清理机制，支持可控时间与竞态边界测试。
+**任务 ID**：B3-1  
+**目标**：为 Mini Redis 增加最小持久化子集（快照 RDB 子集或 AOF 子集），并通过模拟崩溃/重启测试证明数据与 TTL 的恢复语义。
 
 **本次范围**：
-- 待讨论并确定命令子集（如 `EXPIRE`、`TTL`，以及可选的 `SET key val EX/PX ...`）。
-- 明确惰性删除与定期清理的配合方式、过期键在 `GET`/`DEL`/`SET` 覆盖时的状态同步。
-- 使用可注入时钟（避免测试依赖真实 `time.Sleep`）覆盖过期边界、续期、覆盖清除 TTL 与并发场景。
+- 先在快照（RDB 子集）与 AOF（追加日志）之间做选型，明确写入时机（同步 `fsync` / 定期 / 退出时）。
+- 明确带 TTL 键在持久化文件中的表示（绝对过期时间戳 vs 相对剩余秒数）与重启时已过期键的恢复行为。
+- 模拟崩溃（截断末尾不完整记录、进程重启加载新 `Store`）并验证恢复一致性。
 
-**明确不做**：持久化快照/AOF（留给 B3-1）、LRU/LFU 内存淘汰策略、完整 Redis 过期事件通知。
+**明确不做**：AOF rewrite / 后台 fork BGSAVE、主从复制、Cluster 分片。
 
 **先思考**：
-1. 如果在现有单协程 Actor `Store` 里加入「定期扫描过期键」，应该在 `loop()` 里加 `time.Ticker`，还是单独起协程发请求？各自在关停、竞态和时钟可测性上有什么取舍？
-2. 键已到期但尚未被定期清理扫走时，`GET`、`DEL` 和 `SET`（覆盖旧键）分别应该返回什么、对 `expires` 表做什么？
+1. 对比快照和 AOF：写文件途中突然断电（或文件末尾半截记录）时，两者各自怎么发现损坏并恢复，最多丢失多少数据？
+2. 如果把 `SET k v EX 10` 原样记进 AOF，5 分钟后重启重放会发生什么？应该怎样记录过期信息？
 
 **验收标准**：
-- [ ] 单测使用可控时钟覆盖未过期、刚好到期、过期后读取/删除/覆盖、重新设置 TTL、以及 `EXPIRE`/`TTL` 边界返回值（如不存在/无过期）。
-- [ ] 并发与关停测试验证无 data race、无 ticker/goroutine 泄漏。
+- [ ] 单测覆盖正常重启恢复（含永久键、未过期 TTL 键、已过期键、覆盖/删除操作）。
+- [ ] 故障注入测试覆盖末尾截断/损坏记录的恢复或明确报错行为。
 - [ ] `go test -v -race -count=1 ./internal/miniredis/...`、`go vet ./...`、`go test -race -count=1 ./...` 全部通过。
 
 **验证命令**：`go test -v -race -count=1 ./internal/miniredis/...`、`go vet ./...`、`go test -race -count=1 ./...`  
-**下一任务候选**：B3-1 — 快照或 AOF 子集，模拟崩溃后的恢复行为。
+**下一任务候选**：B4-1 — Benchmark、内存/锁竞争分析与复盘。
 
 ## 5. 学习日志（只追加，不覆盖历史）
 
@@ -152,6 +152,7 @@
 | 2026-12-16 | B1-2 | 实现 `Resp.Encode`/`Decode`（5 类 RESP2 帧、`Value` 推断、嵌套数组）及 `TestRespEncodeDecode`/`TestRespDecodeStreamingAndErrors`/`TestRespEncodeErrors`；`go test -v -race -count=1 ./internal/miniredis/...` (1.241s) 与 `go vet ./...` 全通过 | Review 发现：`TestRespEncodeDecode` 缺 `check` 解码断言；`maxParseNumber=1GiB` 过大且缺少数组嵌套深度限制；`Encode` 对未知 `Value` 类型与 `Type==0` 易静默降级或错判；`Parse` 尚未复用 `Decode` 且仍会把 `+`/`-`/`:`/`$` 当 inline；`Decode` 数组内元素遇到 `io.EOF` 未转 `ErrUnexpectedEOF` | 按 Review 清单逐项收紧边界并补全 `check` 断言后，完成 B1-2 验收 |
 | 2026-12-16 | B1-2 | 完成 B1-2 边界收紧与验收：分层上限（64KB/64MB/1M/深32）、严格整数解析、`Decode` 数组内部 `ErrUnexpectedEOF`、`Encode` 严格类型校验与循环深度防护、`Parse` 复用 `Decode` 并拒绝非命令 RESP 前缀、补全 10 组 `TestRespEncodeDecode` 解码断言与边界单测；`go test -v -race -count=1 ./internal/miniredis/...` (1.244s)、`go vet ./...`、`go test -race -count=1 ./...` 全部通过 | 理解通用 `Resp.Decode` 支撑命令层 `Parse` 的分层复用关系；掌握 `depth == 0` 正常 `io.EOF` 与内部元素 `io.ErrUnexpectedEOF` 的语义边界；理解预分配切片上限与递归深度防护的重要性 | 进入 B2-1：设计并发安全内存 KV 与最小命令集并接入 `Server` |
 | 2026-12-21 | B2-1 | 完成 B2-1 修复与验收：`store.go`（提交 `7eaf342` 引入）中修复 `opGet` 改用 `bytes.Clone` 隔离返回切片、`Set` 关闭分支返回 `StoreIsClosed`；`server_test.go` 新增 `startEchoTestServer` 通过 `NewServerWithHandler` 运行两个旧 echo 测试以匹配默认 RESP 服务器行为。`go test -v -race -count=1 ./internal/miniredis/...` (1.291s)、`go vet ./...`、`go test -race -count=1 ./...` (`miniredis` 1.283s, `scheduler` 5.328s) 全部通过 | 理解单协程 Actor 天然保证多键命令（如 `DEL`）原子性；掌握 `bytes.Clone` 兼顾切片隔离与非 nil 空切片语义；已知后续可关注 `Store.Close()` 未 `wg.Wait()` 等待 `loop()` 退出 | B2-2：先设计 TTL 存储模型、时钟注入与过期清理策略 |
+| 2026-12-25 | B2-2 | 完成 B2-2 实现、Review 与验收：`store.go` 通过 `newStoreWithTicks` 注入 `sweepTicks`/`stopSweep`，在 `loop()` 内直接 `select` 消费定期全量清理（`sweepExpired`），`Close()` 增加 `wg.Wait()` 收尾；`ttl_test.go` 补齐不足 1 秒向下取整、过期键 `EXPIRE` 返回 0、混合 `DEL`、惰性清理两表验证、多轮 sweep、`Close` 后 `SetEx`/`Expire`/`GetTTL` 返回 `StoreIsClosed` 及 `Server` 协议边界测试。`go test -v -race -count=1 ./internal/miniredis/...` (1.292s)、`go vet ./...`、`go test -race -count=1 ./...` (`miniredis` 1.290s, `scheduler` 5.325s) 全部通过 | 理解注入 `<-chan time.Time` 在单协程 `loop()` 内消费比另起清理协程更少阻塞与竞态；掌握 `Close` 等待 `wg.Wait()` 后白盒检查内部 map 无竞态；已知限制：当前 `sweepExpired` 全量遍历 `dataExpires`，海量 TTL 键时可能阻塞 `loop()`，且调用方不应主动 `close(sweepTicks)` | B3-1：先做快照 vs AOF 选型与 TTL 持久化语义设计 |
 
 > 日期使用本地实际日期；日志只写真实发生的事。随着记录变多，可将旧记录归档到 `docs/learning-log/`，但本节必须保留最近记录和归档链接。
 
@@ -178,6 +179,7 @@
 | D-017 | 2026-12-16 | RESP2 解析采用严格模式（拒绝裸 `\n`、前导 `+` 长度与空白 inline），按行/Bulk/Array/递归深度分层设限，并由 `Resp.Decode` 统一支撑 `Parse` | 避免不同帧类型复用逻辑或漏检 CRLF 造成流错位与 OOM/栈溢出；代价是不兼容非标准客户端发送的裸 `\n` 或 `+` 前缀长度，且严格限制单次请求深度为 32。 |
 | D-018 | 2026-12-21 | Mini Redis `Store` 采用单协程 Actor（`reqCh`/`closeCh`）串行执行 KV 命令，读写两侧通过复制/`bytes.Clone` 隔离切片 | 与 Redis 单线程执行模型一致，无锁保证多键命令（如 `DEL`）原子性且便于后续接入 TTL/AOF；代价是单核串行吞吐上限、每次读写多一次字节拷贝。 |
 | D-019 | 2026-12-21 | B2-2 TTL 设计：独立 `expires map[string]time.Time` + 注入 `now func() time.Time`；后台协程向 `reqCh` 发清理请求；支持 `EXPIRE`、`TTL`、`SET key val EX seconds`；`SET` 覆盖清除旧 TTL；`now.After(deadline)` 判定过期；`EXPIRE`/`EX` 仅接受正整数秒（`<=0` 报错）；`TTL` 缺失/过期返回 `-2`、永久键返回 `-1`、其余向下取整 | 定期清理只需扫描带 TTL 的键且不增加永久键内存，解耦调度与执行便于测试；代价是须在 `DEL`/`SET`/过期清理处同步维护两张表，且与真 Redis（`>=` 过期、`EXPIRE <= 0` 删除、TTL 四舍五入）语义略有不同。 |
+| D-020 | 2026-12-25 | 修订 D-019 清理触发方式：`Store` 通过 `newStoreWithTicks(now, sweepTicks, stopSweep)` 在 `loop()` 的 `select` 中直接消费 tick 执行 `sweepExpired`，并在 `Close()` 中 `wg.Wait()` 等待退出 | 相比额外起清理协程往 `reqCh` 发请求，少一个 goroutine、无发送阻塞与退出竞态，且测试可确定性触发清理；代价是 `sweepExpired` 全量遍历 `dataExpires` 在海量 TTL 键时有长耗时卡顿风险（留待 B4-1 评估抽样），且调用方不得关闭 `sweepTicks` 通道。 |
 
 ## 7. 待解决问题 / 停车场
 
